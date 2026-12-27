@@ -20,6 +20,10 @@ class ConfigHelper:
     def proxy(self) -> str:
         return str(self._cfg("proxy", "") or "").strip()
 
+    # ---- optional NetEase CloudmusicApi ----
+    def netease_api_url(self) -> str:
+        return str(self._cfg("netease_api_url", "") or "").strip().rstrip("/")
+
     # ---- cookies ----
     def cookies_file(self) -> str:
         configured = str(self._cfg("cookies_file", "") or "").strip()

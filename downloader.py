@@ -1,19 +1,41 @@
-"""Music search & download wrapper (yt-dlp with flat YouTube search & SoundCloud/Bilibili fallback)."""
+"""Multi-source concurrent music search & download engine.
+
+Sources:
+1. NetEase CloudmusicApi (optional / auto-probed on :2222, strict anti-trial filter)
+2. YouTube via yt-dlp --flat-playlist (fast metadata without JS runtime)
+3. Bilibili Web Search API with buvid3 cookie priming (bypasses HTTP 412)
+4. SoundCloud via yt-dlp scsearch5 (lazy fallback when primary pool fails)
+"""
 
 import asyncio
+import html as html_lib
 import json
 import re
 import shutil
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
+from urllib.parse import urlparse
 
+import aiohttp
 from astrbot.api import logger
 from rapidfuzz import fuzz as rfuzz
 
 from .config import ConfigHelper
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+_EM_TAG_RE = re.compile(r"</?em[^>]*>", re.IGNORECASE)
+_FEAT_PAREN_RE = re.compile(
+    r"\s*[\(\[（【]\s*(?:feat\.?|ft\.?|with)\b[^\)\]）】]*[\)\]）】]",
+    re.IGNORECASE,
+)
+_FEAT_INLINE_RE = re.compile(r"\s+(?:feat\.?|ft\.?)\s+.+$", re.IGNORECASE)
+_ARTIST_SPLIT_RE = re.compile(r"\s*(?:&|,|/|、|，|\bfeat\.?\b|\bft\.?\b)\s*", re.IGNORECASE)
 
 
 @dataclass
@@ -29,6 +51,7 @@ class Candidate:
     release_date: str = ""
     track: str = ""
     url: str = ""
+    alternatives: List["Candidate"] = field(default_factory=list, repr=False)
 
 
 class MusicDownloader:
@@ -51,6 +74,10 @@ class MusicDownloader:
 
     def __init__(self, config: ConfigHelper):
         self.config = config
+        self._probed_netease_base: Optional[str] = None
+        self._probed_netease_ts: float = 0.0
+        self._bili_cookies: dict[str, str] = {}
+        self._bili_cookie_ts: float = 0.0
 
     @staticmethod
     def _format_yt_date(raw: str) -> str:
@@ -72,19 +99,261 @@ class MusicDownloader:
     def _sanitize_query(text: str) -> str:
         return re.sub(r'[<>|"&!$`]', "", text or "").strip()
 
+    @classmethod
+    def _build_core_query(cls, title: str, artist: str) -> str:
+        """Build a cleaner query by stripping feat. decorations and keeping primary artist."""
+        clean_t = _FEAT_PAREN_RE.sub("", title or "")
+        clean_t = _FEAT_INLINE_RE.sub("", clean_t).strip()
+        clean_t = re.sub(r"\s*\[[^\]]*\]\s*$", "", clean_t).strip()
+
+        clean_a = ""
+        if artist:
+            primary = _ARTIST_SPLIT_RE.split(artist, maxsplit=1)[0].strip()
+            primary = re.sub(r"\[[^\]]*\]", "", primary).strip()
+            clean_a = primary
+
+        return cls._sanitize_query(f"{clean_t} {clean_a}")
+
+    @staticmethod
+    def _upgrade_https(url: str) -> str:
+        url = (url or "").strip()
+        if url.startswith("//"):
+            return "https:" + url
+        if url.startswith("http://"):
+            return "https://" + url[7:]
+        return url
+
     @staticmethod
     def _extract_thumbnail(d: dict, yt_id: str = "") -> str:
         thumb = str(d.get("thumbnail") or "").strip()
         if thumb:
-            return thumb
+            return MusicDownloader._upgrade_https(thumb)
         thumbs = d.get("thumbnails")
         if isinstance(thumbs, list):
             for item in reversed(thumbs):
                 if isinstance(item, dict) and item.get("url"):
-                    return str(item["url"]).strip()
+                    return MusicDownloader._upgrade_https(str(item["url"]))
         if yt_id:
             return f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
         return ""
+
+    # ── Source 1: NetEase CloudmusicApi (auto-detected) ──────────────────
+
+    async def _resolve_netease_api_base(self) -> Optional[str]:
+        configured = self.config.netease_api_url()
+        if configured:
+            return configured
+
+        now = time.time()
+        if self._probed_netease_base is not None and now - self._probed_netease_ts < 600:
+            return self._probed_netease_base or None
+
+        self._probed_netease_ts = now
+        for base in ("http://host.docker.internal:2222", "http://127.0.0.1:2222"):
+            try:
+                async with aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=1.5)
+                ) as session:
+                    async with session.get(
+                        f"{base}/cloudsearch",
+                        params={"keywords": "test", "limit": 1},
+                    ) as resp:
+                        if resp.status == 200:
+                            data = await resp.json(content_type=None)
+                            if isinstance(data, dict) and data.get("code") == 200:
+                                self._probed_netease_base = base
+                                logger.info(
+                                    f"[MusicShare] 自动检测到 CloudmusicApi: {base}"
+                                )
+                                return base
+            except Exception:
+                continue
+
+        self._probed_netease_base = ""
+        return None
+
+    async def _search_netease_api(
+        self, query: str, core_query: str = ""
+    ) -> List[Candidate]:
+        base = await self._resolve_netease_api_base()
+        if not base:
+            return []
+
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=6)
+            ) as session:
+                songs: list = []
+                for kw in [query, core_query]:
+                    kw = (kw or "").strip()
+                    if not kw:
+                        continue
+                    async with session.get(
+                        f"{base}/cloudsearch", params={"keywords": kw, "limit": 6}
+                    ) as resp:
+                        if resp.status != 200:
+                            continue
+                        payload = await resp.json(content_type=None)
+                        songs = (payload.get("result") or {}).get("songs") or []
+                        if songs:
+                            break
+                    if core_query == query:
+                        break
+
+                if not songs:
+                    return []
+
+                ids = [str(s["id"]) for s in songs if s.get("id")]
+                if not ids:
+                    return []
+
+                async with session.get(
+                    f"{base}/song/url/v1",
+                    params={"id": ",".join(ids), "level": "exhigh"},
+                ) as uresp:
+                    if uresp.status != 200:
+                        return []
+                    upayload = await uresp.json(content_type=None)
+                    url_map = {
+                        str(item.get("id")): item
+                        for item in (upayload.get("data") or [])
+                        if item.get("id")
+                    }
+
+                candidates: List[Candidate] = []
+                for s in songs:
+                    sid = str(s.get("id") or "")
+                    uinfo = url_map.get(sid) or {}
+                    stream_url = str(uinfo.get("url") or "").strip()
+                    # Strict anti-trial check: reject VIP 30s previews & empty streams
+                    if not stream_url or uinfo.get("freeTrialInfo"):
+                        continue
+                    actual_ms = float(uinfo.get("time") or 0)
+                    if actual_ms < 40_000:
+                        continue
+
+                    song_name = str(s.get("name") or "").strip()
+                    artists = [
+                        str(a.get("name") or "").strip()
+                        for a in (s.get("ar") or [])
+                        if a.get("name")
+                    ]
+                    alb = s.get("al") or {}
+                    candidates.append(
+                        Candidate(
+                            duration=actual_ms / 1000.0,
+                            title=song_name,
+                            source="netease_api",
+                            yt_id=sid,
+                            cover_url=self._upgrade_https(str(alb.get("picUrl") or "")),
+                            artist=" / ".join(artists),
+                            album=str(alb.get("name") or "").strip(),
+                            track=song_name,
+                            url=self._upgrade_https(stream_url),
+                        )
+                    )
+                return candidates
+        except Exception as e:
+            logger.warning(f"[MusicShare] CloudmusicApi search error: {e}")
+            return []
+
+    # ── Source 2: Bilibili Web Search API (with buvid3 priming) ──────────
+
+    async def _prime_bili_cookies(
+        self, session: aiohttp.ClientSession, force: bool = False
+    ) -> dict[str, str]:
+        now = time.time()
+        if not force and self._bili_cookies and now - self._bili_cookie_ts < 1800:
+            return self._bili_cookies
+        try:
+            async with session.get(
+                "https://www.bilibili.com/",
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                await resp.read()
+                cookies = {k: v.value for k, v in resp.cookies.items()}
+                # Also pull any cookies stored on session jar
+                for c in session.cookie_jar:
+                    cookies.setdefault(c.key, c.value)
+                if cookies:
+                    self._bili_cookies = cookies
+                    self._bili_cookie_ts = now
+        except Exception as e:
+            logger.debug(f"[MusicShare] Bilibili cookie prime failed: {e}")
+        return self._bili_cookies
+
+    async def _search_bilibili_api(
+        self, query: str, core_query: str = ""
+    ) -> List[Candidate]:
+        headers = {
+            "User-Agent": _BROWSER_UA,
+            "Referer": "https://www.bilibili.com/",
+            "Accept": "application/json, text/plain, */*",
+        }
+        keywords = [query]
+        if core_query and core_query.lower() != query.lower():
+            keywords.append(core_query)
+
+        seen_bvids: set[str] = set()
+        candidates: List[Candidate] = []
+
+        try:
+            async with aiohttp.ClientSession(headers=headers) as session:
+                cookies = await self._prime_bili_cookies(session)
+
+                for kw in keywords:
+                    kw = (kw or "").strip()
+                    if not kw:
+                        continue
+                    for attempt in range(2):
+                        async with session.get(
+                            "https://api.bilibili.com/x/web-interface/search/type",
+                            params={
+                                "search_type": "video",
+                                "keyword": kw,
+                                "page": 1,
+                                "page_size": 8,
+                            },
+                            cookies=cookies,
+                            timeout=aiohttp.ClientTimeout(total=8),
+                        ) as resp:
+                            if resp.status == 412 and attempt == 0:
+                                cookies = await self._prime_bili_cookies(session, force=True)
+                                continue
+                            if resp.status != 200:
+                                break
+                            payload = await resp.json(content_type=None)
+                            items = (payload.get("data") or {}).get("result") or []
+                            for it in items:
+                                bvid = str(it.get("bvid") or "").strip()
+                                if not bvid or bvid in seen_bvids:
+                                    continue
+                                raw_title = str(it.get("title") or "")
+                                clean_title = html_lib.unescape(
+                                    _EM_TAG_RE.sub("", raw_title)
+                                ).strip()
+                                dur = self._parse_duration(str(it.get("duration") or ""))
+                                if dur <= 0:
+                                    continue
+                                seen_bvids.add(bvid)
+                                candidates.append(
+                                    Candidate(
+                                        duration=dur,
+                                        title=clean_title,
+                                        source="bilibili",
+                                        yt_id=bvid,
+                                        cover_url=self._upgrade_https(str(it.get("pic") or "")),
+                                        uploader=str(it.get("author") or "").strip(),
+                                        url=f"https://www.bilibili.com/video/{bvid}",
+                                    )
+                                )
+                            break
+            return candidates
+        except Exception as e:
+            logger.warning(f"[MusicShare] Bilibili API search error: {e}")
+            return []
+
+    # ── Selection & Multi-Source Download ────────────────────────────────
 
     async def select_candidate(
         self,
@@ -94,19 +363,32 @@ class MusicDownloader:
         match_threshold: int = 97,
         llm_picker=None,
     ) -> Tuple[Optional[Candidate], str]:
-        """Search YouTube (fast flat search) with SoundCloud/Bilibili fallback."""
+        """Concurrently search NetEase CloudmusicApi, YouTube flat, and Bilibili API."""
         query = self._sanitize_query(f"{title} {artist}")
         if not query:
             return None, "搜索关键词为空"
 
+        core_query = self._build_core_query(title, artist)
         expected_secs = self._parse_duration(expected_duration)
-        candidates = await self._search(query)
+
+        results = await asyncio.gather(
+            self._search_netease_api(query, core_query),
+            self._search(query),
+            self._search_bilibili_api(query, core_query),
+            return_exceptions=True,
+        )
+        candidates: List[Candidate] = []
+        for item in results:
+            if isinstance(item, list):
+                candidates.extend(item)
 
         if not candidates:
             logger.info(
-                f"[MusicShare] YouTube search empty, trying SoundCloud/Bilibili: {query[:80]}"
+                f"[MusicShare] Primary pool empty, trying SoundCloud: {core_query or query}"
             )
-            candidates = await self._search_fallback_sources(query)
+            candidates = await self._search_with_prefix(
+                "scsearch5", core_query or query, use_proxy=True
+            )
 
         if not candidates:
             return None, f"未搜到匹配结果: {query}"
@@ -145,11 +427,15 @@ class MusicDownloader:
                 f"预期 {expected_secs}s)"
             )
 
+        best.alternatives = [
+            cand for _, tscore, cand in scored if cand is not best and tscore >= 0.42
+        ][:6]
+
         logger.info(
             f"[MusicShare] Selected: {best.title!r} | source={best.source} | "
             f"artist={best.artist or best.uploader!r} "
-            f"({best.duration}s vs expected {expected_secs}s, "
-            f"score={scored[0][0]:.3f}, llm={int(selected_by_llm)})"
+            f"({best.duration:.1f}s vs expected {expected_secs:.1f}s, "
+            f"score={scored[0][0]:.3f}, alts={len(best.alternatives)}, llm={int(selected_by_llm)})"
         )
         return best, ""
 
@@ -159,84 +445,144 @@ class MusicDownloader:
         download_dir: Path,
         original_title: str = "",
         original_artist: str = "",
+        expected_duration: str = "",
     ) -> Tuple[Optional[Path], str]:
-        """Download audio for a pre-selected Candidate with automatic multi-source fallback."""
+        """Try downloading candidate + ranked alternatives with ffprobe duration verification."""
         download_dir.mkdir(parents=True, exist_ok=True)
-        run_tag = uuid.uuid4().hex[:8]
-        output_template = str(download_dir / f"{run_tag}_%(id)s.%(ext)s")
-
-        # 1. Try direct candidate URL (or YouTube watch URL) first
-        target_url = cand.url or (
-            f"https://www.youtube.com/watch?v={cand.yt_id}" if cand.yt_id else ""
-        )
+        expected_secs = self._parse_duration(expected_duration) or cand.duration
+        queue: List[Candidate] = [cand] + list(cand.alternatives or [])
         last_err = ""
-        if target_url:
-            filepath, err = await self._ytdlp_download(
-                target_url,
-                output_template,
-                run_tag=run_tag,
-                use_proxy=(cand.source != "bilibili"),
-            )
-            if filepath:
-                return filepath, ""
-            last_err = err
-            logger.info(
-                f"[MusicShare] Direct download failed ({cand.source}: {err[:90]}), "
-                f"trying fallback sources"
-            )
+        backup_path: Optional[Path] = None
+        backup_diff: float = float("inf")
 
-        fallback_query = self._sanitize_query(f"{original_title} {original_artist}")
-        if not fallback_query:
-            fallback_query = self._sanitize_query(cand.title)
-        if not fallback_query:
-            return None, last_err or "下载失败且无有效回退关键词"
-
-        # 2. If YouTube failed (e.g. bot check / 403), search SoundCloud & Bilibili
-        if cand.source == "yt-dlp":
-            fb_candidates = await self._search_fallback_sources(fallback_query)
-            if fb_candidates:
-                fb_scored = self._score_candidates(
-                    fb_candidates,
-                    expected_secs=cand.duration,
-                    threshold_pct=self.config.match_threshold(),
-                    title=original_title or cand.title,
-                    artist=original_artist or cand.artist,
+        async def _try_one(item: Candidate) -> Tuple[Optional[Path], str]:
+            run_tag = uuid.uuid4().hex[:8]
+            if item.source == "netease_api":
+                return await self._http_download_audio(
+                    item.url, download_dir, run_tag, item.yt_id
                 )
-                qualified = [
-                    item for item in fb_scored if item[1] >= 0.45 and item[2].url
-                ][:2]
-                for total, title_score, fb in qualified:
-                    logger.info(
-                        f"[MusicShare] YouTube blocked/failed, falling back to {fb.source}: "
-                        f"{fb.title!r} ({fb.duration}s, score={total:.3f}, title={title_score:.2f})"
-                    )
-                    fb_tag = uuid.uuid4().hex[:8]
-                    fb_template = str(download_dir / f"{fb_tag}_%(id)s.%(ext)s")
-                    filepath, err = await self._ytdlp_download(
-                        fb.url,
-                        fb_template,
-                        run_tag=fb_tag,
-                        use_proxy=(fb.source != "bilibili"),
-                    )
-                    if filepath:
-                        return filepath, ""
-                    last_err = err or last_err
-
-            # 3. Last resort: try ytsearch5 if cookies exist or non-bot failure
-            logger.info(f"[MusicShare] Retrying with ytsearch5: {fallback_query[:60]}")
-            yt_tag = uuid.uuid4().hex[:8]
-            yt_template = str(download_dir / f"{yt_tag}_%(id)s.%(ext)s")
-            filepath, err = await self._ytdlp_download(
-                f"ytsearch5:{fallback_query}",
-                yt_template,
-                run_tag=yt_tag,
-                use_proxy=True,
+            target_url = item.url or (
+                f"https://www.youtube.com/watch?v={item.yt_id}" if item.yt_id else ""
             )
-            if filepath:
-                return filepath, ""
-            return None, err or last_err or "下载失败"
+            if not target_url:
+                return None, "无有效下载链接"
+            out_tpl = str(download_dir / f"{run_tag}_%(id)s.%(ext)s")
+            return await self._ytdlp_download(
+                target_url,
+                out_tpl,
+                run_tag=run_tag,
+                use_proxy=(item.source != "bilibili"),
+                is_search=False,
+            )
 
-        return None, last_err or "下载失败"
+        async def _verify_and_accept(
+            fp: Path, item: Candidate, has_more: bool
+        ) -> Optional[Path]:
+            nonlocal backup_path, backup_diff
+            actual_dur = await self._probe_audio_duration(fp)
+            if 0 < actual_dur < 15:
+                logger.warning(
+                    f"[MusicShare] Discarding truncated file ({actual_dur:.1f}s) from {item.source}"
+                )
+                fp.unlink(missing_ok=True)
+                return None
+            if expected_secs > 45 and actual_dur > 0:
+                diff = abs(actual_dur - expected_secs)
+                max_ok = max(10.0, expected_secs * 0.10)
+                if diff > max_ok and has_more:
+                    logger.info(
+                        f"[MusicShare] Duration mismatch on {item.source} "
+                        f"({actual_dur:.1f}s vs expected {expected_secs:.1f}s), "
+                        f"keeping as backup and trying next candidate"
+                    )
+                    if diff < backup_diff:
+                        if backup_path is not None:
+                            backup_path.unlink(missing_ok=True)
+                        backup_path = fp
+                        backup_diff = diff
+                    else:
+                        fp.unlink(missing_ok=True)
+                    return None
+            if backup_path is not None:
+                backup_path.unlink(missing_ok=True)
+                backup_path = None
+            logger.info(
+                f"[MusicShare] Downloaded OK via {item.source}: {fp.name} "
+                f"(dur={actual_dur:.1f}s)"
+            )
+            return fp
+
+        skip_youtube = False
+        for idx, item in enumerate(queue):
+            if skip_youtube and item.source == "yt-dlp":
+                continue
+            has_more = idx < len(queue) - 1
+            if idx > 0:
+                logger.info(
+                    f"[MusicShare] Trying alternative [{idx}] {item.source}: "
+                    f"{item.title!r} ({item.duration:.1f}s)"
+                )
+            fp, err = await _try_one(item)
+            if fp is not None:
+                accepted = await _verify_and_accept(fp, item, has_more=True)
+                if accepted is not None:
+                    return accepted, ""
+            else:
+                last_err = err or last_err
+                if (
+                    item.source == "yt-dlp"
+                    and not self.config.cookies_file()
+                    and err
+                    and ("登录验证" in err or "not a bot" in err.lower())
+                ):
+                    logger.info(
+                        "[MusicShare] YouTube requires login/bot check without cookies; "
+                        "skipping remaining YouTube candidates"
+                    )
+                    skip_youtube = True
+
+        # Lazy SoundCloud fallback if primary pool all failed or only had mismatched duration
+        if backup_path is None:
+            core_q = self._build_core_query(
+                original_title or cand.title, original_artist or cand.artist
+            )
+            raw_q = self._sanitize_query(
+                f"{original_title or cand.title} {original_artist or cand.artist}"
+            )
+            sc_query = core_q or raw_q
+            if sc_query and cand.source != "soundcloud":
+                logger.info(f"[MusicShare] Searching SoundCloud fallback: {sc_query[:60]}")
+                sc_cands = await self._search_with_prefix(
+                    "scsearch5", sc_query, use_proxy=True
+                )
+                if sc_cands:
+                    sc_scored = self._score_candidates(
+                        sc_cands,
+                        expected_secs=expected_secs,
+                        threshold_pct=self.config.match_threshold(),
+                        title=original_title or cand.title,
+                        artist=original_artist or cand.artist,
+                    )
+                    qualified = [c for _, ts, c in sc_scored if ts >= 0.45 and c.url][:2]
+                    for j, sc_item in enumerate(qualified):
+                        fp, err = await _try_one(sc_item)
+                        if fp is not None:
+                            accepted = await _verify_and_accept(
+                                fp, sc_item, has_more=(j < len(qualified) - 1)
+                            )
+                            if accepted is not None:
+                                return accepted, ""
+                        else:
+                            last_err = err or last_err
+
+        if backup_path is not None and backup_path.exists():
+            logger.warning(
+                f"[MusicShare] Using best available backup file (diff={backup_diff:.1f}s): "
+                f"{backup_path.name}"
+            )
+            return backup_path, ""
+
+        return None, last_err or "所有音源均下载失败"
 
     async def search_and_download(
         self,
@@ -262,7 +608,10 @@ class MusicDownloader:
             download_dir,
             original_title=title,
             original_artist=artist,
+            expected_duration=expected_duration,
         )
+
+    # ── YouTube flat search & SoundCloud extractor search ────────────────
 
     async def _search(self, query: str) -> List[Candidate]:
         """Fast YouTube search using --flat-playlist to preserve durations without JS runtime."""
@@ -350,7 +699,7 @@ class MusicDownloader:
     async def _search_with_prefix(
         self, prefix: str, query: str, use_proxy: bool = True
     ) -> List[Candidate]:
-        """Search an alternative yt-dlp extractor (e.g. scsearch5, bilisearch5)."""
+        """Search an alternative yt-dlp extractor (e.g. scsearch5)."""
         python_exe = self._find_python()
         if not python_exe:
             return []
@@ -386,8 +735,6 @@ class MusicDownloader:
                     d = json.loads(line)
                     cid = str(d.get("id") or "").strip()
                     raw_url = str(d.get("webpage_url") or d.get("url") or "").strip()
-                    if not raw_url and source_name == "bilibili" and cid:
-                        raw_url = f"https://www.bilibili.com/video/{cid}"
                     if not raw_url:
                         continue
                     dur = float(d.get("duration") or 0) or self._parse_duration(
@@ -419,18 +766,7 @@ class MusicDownloader:
             logger.warning(f"[MusicShare] {source_name} fallback search error: {e}")
             return []
 
-    async def _search_fallback_sources(self, query: str) -> List[Candidate]:
-        """Search SoundCloud and Bilibili concurrently as cookie-free fallback sources."""
-        results = await asyncio.gather(
-            self._search_with_prefix("scsearch5", query, use_proxy=True),
-            self._search_with_prefix("bilisearch5", query, use_proxy=False),
-            return_exceptions=True,
-        )
-        merged: List[Candidate] = []
-        for item in results:
-            if isinstance(item, list):
-                merged.extend(item)
-        return merged
+    # ── Duration probing & HTTP direct download ──────────────────────────
 
     @staticmethod
     def _parse_duration(dur: str) -> float:
@@ -451,9 +787,81 @@ class MusicDownloader:
             return 0.0
         return 0.0
 
+    @staticmethod
+    async def _probe_audio_duration(fp: Path) -> float:
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe or not fp.exists():
+            return 0.0
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffprobe, "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(fp),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+            if proc.returncode == 0:
+                val = stdout.decode("utf-8", errors="replace").strip()
+                if val:
+                    return float(val)
+        except Exception:
+            pass
+        return 0.0
+
+    async def _http_download_audio(
+        self, url: str, download_dir: Path, run_tag: str, song_id: str
+    ) -> Tuple[Optional[Path], str]:
+        """Fast direct streaming download for NetEase CloudmusicApi audio URLs."""
+        path_ext = Path(urlparse(url).path).suffix.lower()
+        if path_ext not in (".mp3", ".m4a", ".flac", ".aac", ".ogg", ".opus", ".wav"):
+            path_ext = ".mp3"
+        raw_fp = download_dir / f"{run_tag}_ne_{song_id}{path_ext}"
+        try:
+            async with aiohttp.ClientSession(
+                headers={"User-Agent": _BROWSER_UA},
+                timeout=aiohttp.ClientTimeout(total=45),
+            ) as session:
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        return None, f"网易云直链下载失败: HTTP {resp.status}"
+                    with open(raw_fp, "wb") as f:
+                        async for chunk in resp.content.iter_chunked(65536):
+                            f.write(chunk)
+            if not raw_fp.exists() or raw_fp.stat().st_size == 0:
+                return None, "网易云直链下载为空"
+
+            target_fmt = (self.config.audio_format() or "mp3").lower()
+            if target_fmt not in ("mp3", "m4a", "opus"):
+                target_fmt = "mp3"
+            if path_ext.lstrip(".") == target_fmt:
+                return raw_fp, ""
+
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                return raw_fp, ""
+            out_fp = download_dir / f"{run_tag}_ne_{song_id}.{target_fmt}"
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg, "-y", "-i", str(raw_fp),
+                "-vn", "-b:a", f"{self.config.audio_quality()}k",
+                str(out_fp),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=60)
+            if proc.returncode == 0 and out_fp.exists() and out_fp.stat().st_size > 0:
+                raw_fp.unlink(missing_ok=True)
+                return out_fp, ""
+            return raw_fp, ""
+        except Exception as e:
+            raw_fp.unlink(missing_ok=True)
+            return None, f"网易云直链下载异常: {e}"
+
+    # ── Multi-Signal Scoring ─────────────────────────────────────────────
+
     @classmethod
     def _title_match_score(cls, title: str, artist: str, cand: Candidate) -> float:
-        """Compare target song/artist against candidate title, track, artist, and uploader."""
         target = re.sub(r"[^\w\s]", " ", (title or "").lower()).strip()
         cand_title = re.sub(r"[^\w\s]", " ", (cand.title or "").lower()).strip()
         cand_track = re.sub(r"[^\w\s]", " ", (cand.track or "").lower()).strip()
@@ -488,20 +896,24 @@ class MusicDownloader:
         title: str,
         artist: str = "",
     ):
-        """Score candidates with title/artist matching, duration, studio bonus, and variant penalty."""
+        """Score candidates across title/artist, strict duration, studio bonus, and variant penalty."""
         max_deviation = max(0.0, (100 - threshold_pct) / 100.0)
         query_ctx = f"{title} {artist}".strip()
         scored = []
 
         for cand in candidates:
             title_score = cls._title_match_score(title, artist, cand)
+            penalty = 0.0
 
-            # Duration score
+            # Strict duration scoring with minimum ±4s grace tolerance
             if expected_secs > 0 and cand.duration > 0:
                 deviation = abs(cand.duration - expected_secs) / expected_secs
+                tol = max(max_deviation, 4.0 / expected_secs)
                 dur_score = max(0.0, 1.0 - deviation)
-                if deviation > max_deviation:
-                    dur_score *= 0.4
+                if deviation > tol:
+                    dur_score *= 0.25
+                if deviation > max(tol * 2.0, 8.0 / expected_secs):
+                    penalty += 0.22
             else:
                 if 45 <= cand.duration <= 540:
                     dur_score = 0.6
@@ -511,7 +923,6 @@ class MusicDownloader:
                     dur_score = 0.45
 
             # Context-aware group-level variant penalty (English + Chinese)
-            penalty = 0.0
             if (
                 cls._HARD_VARIANT_RE.search(cand.title)
                 and not cls._HARD_VARIANT_RE.search(query_ctx)
@@ -525,7 +936,9 @@ class MusicDownloader:
 
             # Official studio signal bonus
             bonus = 0.0
-            if (
+            if cand.source == "netease_api":
+                bonus = 0.05
+            elif (
                 cand.uploader.strip().endswith(" - Topic")
                 or bool(cand.track)
                 or "official audio" in cand.title.lower()
@@ -572,6 +985,7 @@ class MusicDownloader:
         output_template: str,
         run_tag: str = "",
         use_proxy: bool = True,
+        is_search: bool = False,
     ) -> Tuple[Optional[Path], str]:
         """Download via yt-dlp and convert to the configured audio format."""
         python_exe = self._find_python()
@@ -589,12 +1003,14 @@ class MusicDownloader:
             "--audio-format", audio_format,
             f"--audio-quality={self.config.audio_quality()}K",
             "--output", output_template, "--no-progress",
-            "--ignore-no-formats-error",
             "--socket-timeout", "15",
             "--retries", "3",
             "--fragment-retries", "3",
             "--print", "after_move:filepath",
         ]
+        # Only ignore format errors on multi-result searches; on single URLs let real errors surface
+        if is_search:
+            cmd.append("--ignore-no-formats-error")
 
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg:
@@ -648,7 +1064,6 @@ class MusicDownloader:
                 if fp.exists() and fp.stat().st_size > 0:
                     return fp, ""
 
-            # Fallback: scan output directory scoped by run_tag to prevent collisions
             out_dir = Path(output_template).parent
             audio_exts = (".mp3", ".m4a", ".opus", ".webm", ".aac", ".flac", ".wav")
             if out_dir.exists():
@@ -676,7 +1091,6 @@ class MusicDownloader:
 
     @staticmethod
     def _last_error_line(text: str) -> str:
-        """Return the most relevant (last non-empty) yt-dlp error line."""
         for raw in reversed(text.splitlines()):
             line = raw.strip()
             if not line:

@@ -3,7 +3,7 @@ display_name: AnyMusic
 author: "AMYdd00"
 desc: "自动识别主流音乐平台分享链接与 QQ 分享卡片，解析元数据并基于多维评分/LLM 智能选歌下载高质量音频，支持流光毛玻璃信息卡片、语音识歌与点歌。"
 short_desc: "全平台音乐解析 · 流光毛玻璃卡片 · LLM 智能选歌 · 语音识歌"
-version: "1.1.2"
+version: "1.1.3"
 
 repo: "https://github.com/AMYdd00/astrbot_plugin_anymusic"
 support_platforms:

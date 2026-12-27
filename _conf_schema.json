@@ -11,6 +11,12 @@
     "hint": "可选。当 YouTube 提示机器人验证时，可填入 Netscape 格式 cookies.txt 路径（如 data/plugin_data/music_share/cookies.txt）；留空也会自动检测该默认路径，并在 YouTube 受限时自动回退到 SoundCloud / Bilibili 音源。",
     "default": ""
   },
+  "netease_api_url": {
+    "type": "string",
+    "description": "网易云 CloudmusicApi 地址",
+    "hint": "可选。如 http://host.docker.internal:2222；留空时会自动探测本机/宿主机 2222 端口是否存在可用的 CloudmusicApi，并自动剔除 30 秒 VIP 试听片段。",
+    "default": ""
+  },
   "download_dir": {
     "type": "string",
     "description": "下载目录",

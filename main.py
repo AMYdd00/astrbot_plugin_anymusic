@@ -45,7 +45,7 @@ from .utils import (
 )
 
 
-@register("astrbot_plugin_anymusic", "AMYdd00", "AnyMusic", "1.1.2")
+@register("astrbot_plugin_anymusic", "AMYdd00", "AnyMusic", "1.1.3")
 class MusicSharePlugin(Star):
     """Auto-detect music links & LLM song search / voice recognition tool."""
 
@@ -174,6 +174,7 @@ class MusicSharePlugin(Star):
             display_artist=info.artist,
             original_title=parsed_title,
             original_artist=parsed_artist,
+            expected_duration=info.duration,
             force_mode=(mode if mode == "都发送" else None),
         ):
             yield result
@@ -915,24 +916,33 @@ class MusicSharePlugin(Star):
         await event._dispatch_send(event.bot, raw_event, is_group, session_id, segments)
 
     async def _send_voice_direct(self, event, audio_file: Path) -> None:
-        if self._is_aiocqhttp(event):
+        # 1) Primary: send standard audio file via Record so protocol-side FFmpeg
+        #    reads exact duration via ffprobe and sets accurate QQ voice bubble length.
+        try:
+            await event.send(
+                event.chain_result([Record.fromFileSystem(str(audio_file))])
+            )
+            return
+        except Exception as first_err:
+            if not self._is_aiocqhttp(event):
+                raise
+            logger.warning(
+                f"[MusicShare] 标准 Record 发送失败 ({first_err})，"
+                f"尝试容器内置 SILK v3 编码直发"
+            )
             silk_file = await self._encode_to_tencent_silk(audio_file)
+            if silk_file is None:
+                raise first_err
             try:
-                if silk_file is not None:
-                    payload = file_to_base64(str(silk_file))
-                else:
-                    payload = file_to_base64(str(audio_file))
+                payload = file_to_base64(str(silk_file))
                 await self._send_aiocqhttp_raw(
                     event, [{"type": "record", "data": {"file": payload}}]
                 )
-                return
             finally:
-                if silk_file is not None:
-                    try:
-                        silk_file.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-        await event.send(event.chain_result([Record.fromFileSystem(str(audio_file))]))
+                try:
+                    silk_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     async def _send_file_direct(
         self, event, audio_file: Path, display_name: str
@@ -1094,6 +1104,7 @@ class MusicSharePlugin(Star):
         display_artist: str = "",
         original_title: str = "",
         original_artist: str = "",
+        expected_duration: str = "",
         force_mode: Optional[str] = None,
     ):
         download_dir = Path(StarTools.get_data_dir("music_share")) / "downloads"
@@ -1104,6 +1115,7 @@ class MusicSharePlugin(Star):
             download_dir,
             original_title=original_title or display_title,
             original_artist=original_artist or display_artist,
+            expected_duration=expected_duration,
         )
         if not audio_file:
             async for r in self._send_text(

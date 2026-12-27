@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [1.1.3] - 2026-12-28
+
+### Added
+- **多音源并发搜索与自动回退池**：并发检索 **网易云 `CloudmusicApi`**（可配置或自动探测 `:2222` 端口，严格过滤 VIP 30 秒试听片段）+ **YouTube `--flat-playlist`** + **Bilibili Web Search API**（自动预热 `buvid3` Cookie 解决 HTTP 412），主音源池均不可用时懒加载 **SoundCloud** 回退。
+- **核心关键词清洗 (`_build_core_query`)**：自动去掉 `(feat. ...)` 等修饰词与副歌手，大幅提升 B站/网易云/SoundCloud 检索命中率。
+- **下载后 `ffprobe` 时长硬校验**：自动剔除截断音频（`<15s`），若时长与预期偏差超过 `max(10s, 10%)` 自动继续尝试队列中其他候选音源。
+- **新增可选配置 `netease_api_url`**：支持手动指定或自动探测 `CloudmusicApi`。
+
+### Fixed
+- **修复 QQ 语音气泡显示时长不对的问题**：改为优先发送标准 MP3/M4A/OPUS `Record`（由协议端 `@luckylillia-dev/plugin-ffmpeg` 精确 `ffprobe` 读取时长并编码 SILK）；仅在协议端未装 FFmpeg 插件报错时自动回退到容器内置 SILK v3 直发。
+- **修复单曲 URL 下载被 `--ignore-no-formats-error` 掩盖真实报错**：仅在多结果搜索下载时启用该参数，单曲 URL 准确抛出机器人验证/403 等真实原因。
+- **严格化时长评分**：新增 ±4s 宽容阈值，对偏差超双倍的加速版/TV Size 额外惩罚 `-0.22`，避免 215s 加速版或 93s 短版压过原曲。
+
 ## [1.1.2] - 2026-12-28
 
 ### Fixed
