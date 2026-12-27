@@ -27,9 +27,9 @@ class SongInfo:
 
 
 AM_URL_RE = re.compile(
-    r"https?://music\.apple\.com/[a-z]{2,3}/"
+    r"https?://music\.apple\.com/[a-z]{2,3}(?:-[a-z]{2,3})?/"
     r"(?:album|song|playlist)/"
-    r"[^/?]+/(\d+)"
+    r"(?:[^/?]+/)?(\d+)"
     r"(?:\?i=(\d+))?",
     re.IGNORECASE,
 )
@@ -62,11 +62,11 @@ class AppleMusicParser:
     def is_apple_music_url(url: str) -> bool:
         return bool(AM_URL_RE.search(url))
 
-    async def parse(self, url: str) -> Optional[SongInfo]:
+    async def parse(self, url: str, proxy: Optional[str] = None) -> Optional[SongInfo]:
         if not self.is_apple_music_url(url):
             return None
 
-        html = await self._fetch(url)
+        html = await self._fetch(url, proxy=proxy)
         if not html:
             return None
 
@@ -133,6 +133,14 @@ class AppleMusicParser:
         artist = re.sub(r"\s*[-—–]\s*Single\s*$", "", artist, flags=re.IGNORECASE).strip()
         # Chinese: "的专辑" / "的单曲" / "的EP" suffix
         artist = re.sub(r"\s*的(?:专辑|单曲|EP|唱片)\s*$", "", artist).strip()
+        # Apple Music CN title suffix: "演唱（含有歌词）" / "演唱"
+        artist = re.sub(
+            r"\s*演唱(?:\s*[（(][^）)]*[）)])?\s*$", "", artist
+        ).strip()
+        # Fallback: remove trailing parenthesized decorations (only if non-empty remains)
+        stripped = re.sub(r"\s*[（(][^）)]*[）)]\s*$", "", artist).strip()
+        if stripped:
+            artist = stripped
         # Chinese: "由 XXX 演唱"
         m = re.match(r"^由\s*(.+?)\s*演唱\s*$", artist)
         if m:
@@ -172,33 +180,36 @@ class AppleMusicParser:
         duration = ""
         release_date = ""
 
+        def _scan(data: dict) -> None:
+            nonlocal duration, release_date
+            if not duration:
+                raw_dur = data.get("timeRequired", "") or data.get("duration", "")
+                if raw_dur:
+                    m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(raw_dur))
+                    if m:
+                        h = m.group(1) or "0"
+                        mi = m.group(2) or "00"
+                        s = m.group(3) or "00"
+                        dur_str = f"{h}:{mi.zfill(2)}:{s.zfill(2)}"
+                        dur_str = re.sub(r"^0:", "", dur_str)
+                        dur_str = re.sub(r"^00:", "", dur_str)
+                        duration = dur_str
+            if not release_date:
+                rdate = data.get("datePublished", "")
+                if rdate:
+                    release_date = str(rdate)[:10]
+
         for script in soup.find_all("script", type="application/ld+json"):
             if not script.string:
                 continue
             try:
                 data = json.loads(script.string)
-                if not isinstance(data, dict):
-                    continue
-
-                # Extract duration
-                raw_dur = data.get("timeRequired", "")
-                if not raw_dur:
-                    raw_dur = data.get("duration", "")
-                if raw_dur:
-                    m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", raw_dur)
-                    if m:
-                        h = m.group(1) or "0"
-                        mi = m.group(2) or "00"
-                        s = m.group(3) or "00"
-                        duration = f"{h}:{mi.zfill(2)}:{s.zfill(2)}"
-                        # Strip leading 0:
-                        duration = re.sub(r"^0:", "", duration)
-                        duration = re.sub(r"^00:", "", duration)
-
-                # Extract release_date
-                rdate = data.get("datePublished", "")
-                if rdate:
-                    release_date = rdate[:10]  # YYYY-MM-DD
+                if isinstance(data, dict):
+                    _scan(data)
+                elif isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict):
+                            _scan(item)
             except Exception:
                 pass
 
@@ -220,10 +231,12 @@ class AppleMusicParser:
                 continue
             try:
                 data = json.loads(script.string)
-                if isinstance(data, dict):
-                    album_name = self._find_album_in_jsonld(data)
-                    if album_name:
-                        return album_name
+                items = data if isinstance(data, list) else [data]
+                for item in items:
+                    if isinstance(item, dict):
+                        album_name = self._find_album_in_jsonld(item)
+                        if album_name:
+                            return album_name
             except Exception:
                 pass
 
@@ -264,10 +277,11 @@ class AppleMusicParser:
                     return result
         return ""
 
-    async def _fetch(self, url: str) -> Optional[str]:
+    async def _fetch(self, url: str, proxy: Optional[str] = None) -> Optional[str]:
+        effective_proxy = proxy if proxy is not None else self.proxy
         kwargs = {}
-        if self.proxy:
-            kwargs["proxy"] = self.proxy
+        if effective_proxy:
+            kwargs["proxy"] = effective_proxy
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(

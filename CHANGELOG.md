@@ -1,5 +1,38 @@
 # CHANGELOG
 
+## [1.1.0] - 2026-12-27
+
+### Added
+- **QQ / OneBot 分享卡片识别**：新增 `extract_music_url_from_event`，自动解析 JSON/XML 分享卡片内的音乐链接（兼容 `\/`、`&amp;` 等转义）
+- **网易云详情 API**：新增 `parse_netease_song`，直接提取高清封面、专辑、时长与发行日期，支持 `y.music.163.com/m/song` 与 `163cn.tv` 短链
+- **更多链接格式**：新增 `YOUTUBE_MUSIC` 平台标识，支持 Spotify `spotify.link` / `spoti.fi`、Apple Music `zh-cn` 与无 slug 链接、QQ 音乐 `c/c6.y.qq.com` 短链
+- **黑胶质感兜底封面**：封面缺失或下载失败时自动渲染带品牌色氛围光晕与黑胶唱片纹理的高级默认封面
+- **仓库卫生**：`.gitignore` 新增 `fonts/`，避免误提交运行时自动下载的 Noto Sans SC 字体
+
+### Changed
+- **全新 Apple Music 风格流光毛玻璃卡片 (`cover_card.py`)**：
+  - 全幅封面模糊氛围背景 + 折射毛砂玻璃内卡 + 2x 超采样对角线高光描边 + 纯 RGB 不透明 PNG（杜绝移动端白角）
+  - 修复平台胶囊徽章文字偏移不居中的问题：改用 `textbbox` 真实墨水边界精确计算像素级水平与垂直居中，并配备发光品牌色圆点（兼容英文大写与中文平台名）
+  - 用 `ImageOps.fit` 1:1 居中裁剪与对称黑边裁剪替代旧版破坏性白底裁剪，避免 16:9 YouTube 封面被压扁
+  - 移除“艺术家”冗余前缀，引入动态垂直居中排版、渐隐分割线、磨砂元数据标签胶囊与极简品牌进度条页脚
+  - 字体下载增加 `asyncio.Lock` 与原子 `.tmp` 替换，防止并发重复下载或损坏字体文件
+- **单通道点歌与识歌流程 (`main.py` / `downloader.py`)**：
+  - 拆分 `select_candidate` 与 `download_candidate`，点歌与语音识歌不再重复运行两次 yt-dlp，封面信息与实际下载曲目 100% 一致
+  - 下载临时文件改为 `{run_tag}_%(id)s.%(ext)s`，消除并发覆盖、特殊字符与超长文件名错误；发送附件时使用清洗后的 `歌名 - 歌手.ext`
+  - 增强多维评分：综合歌名/轨道名/歌手/频道（去掉 `- Topic`），官方音源加分（`+0.06`），中英文上下文感知惩罚伴奏/翻唱/纯音乐/Live 等非原曲变体
+  - 放宽 LLM 二次选歌候选窗口（仅在多高分候选时触发），提示词新增歌手/频道字段
+  - 链接解析结果全部动态传递最新 `proxy`，封面卡片改为始终生成发送，临时卡片在 `finally` 中安全清理
+
+### Fixed
+- 修复网易云 `/#/song?id=...` 锚点在 HTTP 请求中被丢弃导致解析到首页的 bug
+- 修复 `utils.py` 中 `_TITLE_CLEANERS` 全局替换下划线污染非酷狗平台歌名的 bug
+- 修复 SoundCloud / Bilibili 音频在卡片中被误标为 `youtube` 的 bug
+- 修复 `SpotifyParser` 在 oEmbed 失败时重复请求两次 HTML 页面的性能浪费
+- 修复 `AppleMusicParser` / `SpotifyParser` 未兼容 JSON-LD 根节点为列表的问题
+- 修复 `ResultCache` 无容量上限导致长期运行内存只增不减的问题
+- 完善 `recognize_song` 关闭状态提示与 yt-dlp 详细错误归因（保留先前未提交改进）
+- 更新 `metadata.yaml`、`_conf_schema.json` 与 `README.md`，清除已移除的 `spotdl` / 双引擎过时描述
+
 ## [1.0.5] - 2026-07-02
 
 ### Removed

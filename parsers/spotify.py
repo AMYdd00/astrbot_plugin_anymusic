@@ -31,6 +31,12 @@ SPOTIFY_ALBUM_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Spotify short share links (spotify.link / spoti.fi)
+SPOTIFY_SHORT_RE = re.compile(
+    r"https?://(?:spotify\.link|spoti\.fi)/[a-zA-Z0-9]+",
+    re.IGNORECASE,
+)
+
 # Alternative: extract song via oEmbed endpoint (no HTML parsing needed)
 SPOTIFY_OEMBED_URL = "https://open.spotify.com/oembed?url={url}"
 
@@ -43,28 +49,58 @@ class SpotifyParser:
 
     @staticmethod
     def is_spotify_url(url: str) -> bool:
-        """Check if the url is a Spotify track or album link."""
+        """Check if the url is a Spotify track, album, or short share link."""
         clean = url.split("?")[0] if "?" in url else url
-        return bool(SPOTIFY_TRACK_RE.search(clean) or SPOTIFY_ALBUM_RE.search(clean))
+        return bool(
+            SPOTIFY_TRACK_RE.search(clean)
+            or SPOTIFY_ALBUM_RE.search(clean)
+            or SPOTIFY_SHORT_RE.search(clean)
+        )
 
-    async def parse(self, url: str) -> Optional[SongInfo]:
-        """Fetch the Spotify page and extract song info.
+    async def _resolve_short_url(self, url: str, proxy: Optional[str] = None) -> str:
+        """Follow redirect for spotify.link / spoti.fi short links."""
+        if not SPOTIFY_SHORT_RE.search(url):
+            return url
+        effective_proxy = proxy if proxy is not None else self.proxy
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        }
+        try:
+            kwargs = {
+                "headers": headers,
+                "timeout": aiohttp.ClientTimeout(total=12),
+                "allow_redirects": True,
+            }
+            if effective_proxy:
+                kwargs["proxy"] = effective_proxy
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, **kwargs) as resp:
+                    resolved = str(resp.url)
+                    if resolved:
+                        return resolved
+        except Exception:
+            pass
+        return url
 
-        Uses oEmbed for title/cover, supplements with HTML for
-        artist, album, duration and release_date."""
+    async def parse(self, url: str, proxy: Optional[str] = None) -> Optional[SongInfo]:
+        """Fetch Spotify metadata using oEmbed + a single HTML fetch."""
+        effective_proxy = proxy if proxy is not None else self.proxy
+        target_url = await self._resolve_short_url(url, proxy=effective_proxy)
+
         # oEmbed gives title + cover reliably (no JS needed)
-        info = await self._parse_via_oembed(url)
-        if not info:
-            # Fallback: HTML meta tag parsing
-            info = await self._parse_via_html(url)
+        info = await self._parse_via_oembed(target_url, proxy=effective_proxy)
+
+        # Fetch HTML once (used either as primary fallback or metadata supplement)
+        html = await self._fetch(target_url, proxy=effective_proxy)
+        soup = BeautifulSoup(html, "html.parser") if html else None
+
+        if not info and soup is not None:
+            info = self._parse_soup_basic(soup)
 
         if not info:
             return None
 
-        # Supplement extra metadata from HTML (best-effort)
-        html = await self._fetch(url)
-        if html:
-            soup = BeautifulSoup(html, "html.parser")
+        if soup is not None:
             extra = self._parse_html_extra(soup)
             if not info.artist and extra.get("artist"):
                 info.artist = extra["artist"]
@@ -77,8 +113,11 @@ class SpotifyParser:
 
         return info
 
-    async def _parse_via_oembed(self, url: str) -> Optional[SongInfo]:
+    async def _parse_via_oembed(
+        self, url: str, proxy: Optional[str] = None
+    ) -> Optional[SongInfo]:
         """Parse via Spotify oEmbed endpoint, with retry."""
+        effective_proxy = proxy if proxy is not None else self.proxy
         oembed_url = SPOTIFY_OEMBED_URL.format(url=url)
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -87,8 +126,8 @@ class SpotifyParser:
             try:
                 async with aiohttp.ClientSession() as session:
                     kwargs = {"headers": headers, "timeout": aiohttp.ClientTimeout(total=15)}
-                    if self.proxy:
-                        kwargs["proxy"] = self.proxy
+                    if effective_proxy:
+                        kwargs["proxy"] = effective_proxy
                     async with session.get(oembed_url, **kwargs) as resp:
                         if resp.status != 200:
                             if attempt < 2:
@@ -147,14 +186,8 @@ class SpotifyParser:
         # Can't split — just return title as is
         return title.strip(), None
 
-    async def _parse_via_html(self, url: str) -> Optional[SongInfo]:
-        """Fallback: parse via HTML meta tags."""
-        html = await self._fetch(url)
-        if not html:
-            return None
-
-        soup = BeautifulSoup(html, "html.parser")
-
+    def _parse_soup_basic(self, soup: BeautifulSoup) -> Optional[SongInfo]:
+        """Extract basic SongInfo from an already-parsed Spotify HTML soup."""
         og_title = soup.find("meta", property="og:title")
         title_text = str(og_title["content"]).strip() if og_title and og_title.get("content") else ""
         og_desc = soup.find("meta", property="og:description")
@@ -175,6 +208,16 @@ class SpotifyParser:
             cover_url=cover_url,
             source="spotify",
         )
+
+    async def _parse_via_html(
+        self, url: str, proxy: Optional[str] = None
+    ) -> Optional[SongInfo]:
+        """Fallback: parse via HTML meta tags."""
+        html = await self._fetch(url, proxy=proxy)
+        if not html:
+            return None
+        soup = BeautifulSoup(html, "html.parser")
+        return self._parse_soup_basic(soup)
 
     def _parse_info(
         self, og_title: str, og_desc: str
@@ -240,8 +283,10 @@ class SpotifyParser:
                 continue
             try:
                 data = json.loads(script.string)
-                if isinstance(data, dict):
-                    self._walk_jsonld_extra(data, result)
+                items = data if isinstance(data, list) else [data]
+                for item in items:
+                    if isinstance(item, dict):
+                        self._walk_jsonld_extra(item, result)
             except Exception:
                 pass
 
@@ -302,8 +347,9 @@ class SpotifyParser:
                 if not result.get("album") and val.get("name"):
                     result["album"] = str(val["name"]).strip()
 
-    async def _fetch(self, url: str) -> Optional[str]:
+    async def _fetch(self, url: str, proxy: Optional[str] = None) -> Optional[str]:
         """Fetch HTML content from the URL."""
+        effective_proxy = proxy if proxy is not None else self.proxy
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -312,8 +358,8 @@ class SpotifyParser:
         try:
             async with aiohttp.ClientSession() as session:
                 kwargs = {"headers": headers, "timeout": aiohttp.ClientTimeout(total=15)}
-                if self.proxy:
-                    kwargs["proxy"] = self.proxy
+                if effective_proxy:
+                    kwargs["proxy"] = effective_proxy
                 async with session.get(url, **kwargs) as resp:
                     if resp.status != 200:
                         return None

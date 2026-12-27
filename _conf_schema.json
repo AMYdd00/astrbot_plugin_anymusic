@@ -72,7 +72,7 @@
   "send_mode": {
     "type": "string",
     "description": "识别后发送方式",
-    "hint": "识别 Apple Music / Spotify 链接并下载后，发送语音消息还是音频文件，或者同时发送。",
+    "hint": "识别音乐链接或分享卡片并下载后，发送语音消息还是音频文件，或者同时发送。",
     "default": "都发送",
     "options": ["仅语音", "仅文件", "都发送"]
   },
@@ -85,7 +85,7 @@
   "llm_search_enabled": {
     "type": "bool",
     "description": "启用 LLM 智能选歌",
-    "hint": "开启后，双引擎搜索结果会交由 LLM 二次分析，从候选中选出最匹配的版本，避免翻唱/原唱误匹配。",
+    "hint": "开启后，yt-dlp 搜索结果会交由 LLM 二次分析，从高分候选中选出最匹配的原曲版本，避免翻唱/伴奏/Live 误匹配。",
     "default": false
   },
   "llm_search_provider": {

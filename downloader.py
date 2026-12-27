@@ -1,11 +1,20 @@
 """Music search & download wrapper (yt-dlp)."""
-import asyncio, json, re
+
+import asyncio
+import json
+import re
+import shutil
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, List, Tuple
-from rapidfuzz import fuzz as rfuzz
+from typing import List, Optional, Tuple
+
 from astrbot.api import logger
+from rapidfuzz import fuzz as rfuzz
+
 from .config import ConfigHelper
+
 
 @dataclass
 class Candidate:
@@ -14,89 +23,226 @@ class Candidate:
     source: str
     yt_id: str = ""
     cover_url: str = ""
+    artist: str = ""
+    uploader: str = ""
+    album: str = ""
+    release_date: str = ""
+    track: str = ""
+
 
 class MusicDownloader:
+    # Hard non-original variants (strong penalty unless requested by user)
+    _HARD_VARIANT_RE = re.compile(
+        r"\b(?:instrumental|karaoke|off\s*vocal|backing\s*track|minus\s*one|"
+        r"vocal\s*only|a\s*cappella|acappella|cover|nightcore|daycore|"
+        r"slowed|sped\s*up|8d\s*audio|reaction|tutorial|lesson|"
+        r"drum\s*cover|bass\s*cover|piano\s*ver|guitar\s*ver)\b"
+        r"|伴奏|纯音乐|卡拉\s*ok|消音|翻唱|倍速|慢速|串烧|教学|钢琴版|吉他版",
+        re.IGNORECASE,
+    )
+
+    # Soft live/remix variants (moderate penalty unless requested by user)
+    _SOFT_VARIANT_RE = re.compile(
+        r"\b(?:live|concert|unplugged|acoustic|remix|bootleg|mashup)\b"
+        r"|dj\s*版|现场|演唱会|音乐节",
+        re.IGNORECASE,
+    )
+
     def __init__(self, config: ConfigHelper):
         self.config = config
 
-    async def search_and_download(
-        self, title: str, artist: str,
-        expected_duration: str, match_threshold: int, download_dir: Path,
+    @staticmethod
+    def _format_yt_date(raw: str) -> str:
+        raw = str(raw or "").strip()
+        if len(raw) == 8 and raw.isdigit():
+            return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+        if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+            return raw[:10]
+        return ""
+
+    @staticmethod
+    def _clean_uploader(uploader: str) -> str:
+        u = (uploader or "").strip()
+        if u.endswith(" - Topic"):
+            u = u[:-8].strip()
+        return u
+
+    @staticmethod
+    def _sanitize_query(text: str) -> str:
+        return re.sub(r'[<>|"&!$`]', "", text or "").strip()
+
+    async def select_candidate(
+        self,
+        title: str,
+        artist: str = "",
+        expected_duration: str = "",
+        match_threshold: int = 97,
         llm_picker=None,
-    ) -> Tuple[Optional[Path], str]:
-        query = f"{title} {artist}".strip()
-        query = re.sub(r'[<>|"&!$`]', "", query).strip()
+    ) -> Tuple[Optional[Candidate], str]:
+        """Search YouTube and select the best-matching Candidate without downloading."""
+        query = self._sanitize_query(f"{title} {artist}")
         if not query:
             return None, "搜索关键词为空"
 
-        download_dir.mkdir(parents=True, exist_ok=True)
         expected_secs = self._parse_duration(expected_duration)
-
         candidates = await self._search(query)
-
         if not candidates:
             return None, f"未搜到匹配结果: {query}"
 
-        if llm_picker is not None:
-            best = await llm_picker(candidates, title, artist)
-            if best is None:
-                best = self._pick_best(candidates, expected_secs, match_threshold, title)
-            else:
-                logger.info(
-                    f"[MusicShare] LLM Selected: {best.title!r} "
-                    f"({best.source}, {best.duration}s)"
-                )
-        else:
-            best = self._pick_best(candidates, expected_secs, match_threshold, title)
+        scored = self._score_candidates(
+            candidates, expected_secs, match_threshold, title, artist
+        )
+        best = scored[0][2] if scored else None
+        selected_by_llm = False
+
+        if llm_picker is not None and best is not None:
+            top_score = scored[0][0]
+            top_candidates = [
+                cand for total, _, cand in scored if total >= top_score - 0.15
+            ][:5]
+            if len(top_candidates) > 1:
+                llm_best = await llm_picker(top_candidates, title, artist)
+                if llm_best is not None:
+                    llm_total = next(
+                        (total for total, _, cand in scored if cand is llm_best),
+                        -999.0,
+                    )
+                    if llm_total >= top_score - 0.12:
+                        best = llm_best
+                        selected_by_llm = True
+                    else:
+                        logger.warning(
+                            f"[MusicShare] LLM picked a much lower-scored version "
+                            f"({llm_best.title!r}, {llm_total:.3f} vs {top_score:.3f}), "
+                            f"using algorithm best"
+                        )
 
         if best is None:
-            return None, (f"未找到时长匹配的歌曲 (精度 {match_threshold}%, "
-                         f"预期 {expected_secs}s)")
-        if llm_picker is None:
-            logger.info(
-                f"[MusicShare] Selected: {best.title!r} ({best.source}, "
-                f"{best.duration}s vs expected {expected_secs}s)"
+            return None, (
+                f"未找到匹配的歌曲 (匹配精度 {match_threshold}%, "
+                f"预期 {expected_secs}s)"
             )
-        filepath, dl_err = await self._download(best, download_dir, title, artist)
-        if not filepath:
-            return None, dl_err or "下载失败"
-        return filepath, ""
+
+        logger.info(
+            f"[MusicShare] Selected: {best.title!r} | artist={best.artist or best.uploader!r} "
+            f"({best.duration}s vs expected {expected_secs}s, "
+            f"score={scored[0][0]:.3f}, llm={int(selected_by_llm)})"
+        )
+        return best, ""
+
+    async def download_candidate(
+        self,
+        cand: Candidate,
+        download_dir: Path,
+        original_title: str = "",
+        original_artist: str = "",
+    ) -> Tuple[Optional[Path], str]:
+        """Download audio for a pre-selected Candidate using a collision-free filename."""
+        download_dir.mkdir(parents=True, exist_ok=True)
+        run_tag = uuid.uuid4().hex[:8]
+        output_template = str(download_dir / f"{run_tag}_%(id)s.%(ext)s")
+
+        # 1. Try direct YouTube ID download first
+        if cand.yt_id:
+            url = f"https://www.youtube.com/watch?v={cand.yt_id}"
+            filepath, err = await self._ytdlp_download(url, output_template, run_tag=run_tag)
+            if filepath:
+                return filepath, ""
+            logger.info(
+                f"[MusicShare] ID download failed ({err[:80]}), falling back to search"
+            )
+
+        # 2. Fallback: search by original title + artist
+        fallback_query = self._sanitize_query(f"{original_title} {original_artist}")
+        if not fallback_query:
+            fallback_query = self._sanitize_query(cand.title)
+        if not fallback_query:
+            return None, "下载失败且无有效回退关键词"
+
+        logger.info(f"[MusicShare] Retrying with ytsearch5: {fallback_query[:60]}")
+        filepath, err = await self._ytdlp_download(
+            f"ytsearch5:{fallback_query}", output_template, run_tag=run_tag
+        )
+        if filepath:
+            return filepath, ""
+        return None, err or "下载失败"
+
+    async def search_and_download(
+        self,
+        title: str,
+        artist: str,
+        expected_duration: str,
+        match_threshold: int,
+        download_dir: Path,
+        llm_picker=None,
+    ) -> Tuple[Optional[Path], str]:
+        """Backward-compatible wrapper: select best candidate then download it."""
+        best, err = await self.select_candidate(
+            title,
+            artist,
+            expected_duration=expected_duration,
+            match_threshold=match_threshold,
+            llm_picker=llm_picker,
+        )
+        if best is None:
+            return None, err or "未找到匹配的歌曲"
+        return await self.download_candidate(
+            best,
+            download_dir,
+            original_title=title,
+            original_artist=artist,
+        )
 
     async def _search(self, query: str) -> List[Candidate]:
-        """Search YouTube via yt-dlp ytsearch3.
-
-        Uses --ignore-no-formats-error to skip individual results that have
-        no available formats (deleted/restricted videos).  Even if yt-dlp
-        exits non-zero, we parse whatever JSON lines were successfully output.
-        """
+        """Search YouTube via yt-dlp ytsearch5 and populate rich metadata."""
         python_exe = self._find_python()
-        if not python_exe: return []
+        if not python_exe:
+            return []
 
-        cmd = [python_exe, "-m", "yt_dlp", f"ytsearch3:{query}",
-               "--dump-json", "--no-warnings", "--no-playlist",
-               "--skip-download", "--quiet",
-               "--ignore-no-formats-error"]
+        cmd = [
+            python_exe, "-m", "yt_dlp", f"ytsearch5:{query}",
+            "--dump-json", "--no-warnings", "--no-playlist",
+            "--skip-download", "--quiet",
+            "--ignore-no-formats-error",
+        ]
         proxy = self.config.proxy()
-        if proxy: cmd.extend(["--proxy", proxy])
+        if proxy:
+            cmd.extend(["--proxy", proxy])
 
         try:
-            proc = await asyncio.create_subprocess_exec(*cmd,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
             stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=self.config.search_timeout())
-            candidates = []
+                proc.communicate(), timeout=self.config.search_timeout()
+            )
+            candidates: List[Candidate] = []
             output = stdout.decode("utf-8", errors="replace").strip()
             for line in output.split("\n"):
-                if not line: continue
+                if not line:
+                    continue
                 try:
                     d = json.loads(line)
                     dur = float(d.get("duration", 0) or 0)
                     if dur <= 0:
                         continue
-                    candidates.append(Candidate(
-                        duration=dur,
-                        title=d.get("title", ""),
-                        source="yt-dlp", yt_id=d.get("id", "")))
+                    raw_date = d.get("release_date") or d.get("upload_date") or ""
+                    candidates.append(
+                        Candidate(
+                            duration=dur,
+                            title=str(d.get("title") or "").strip(),
+                            source="yt-dlp",
+                            yt_id=str(d.get("id") or "").strip(),
+                            cover_url=str(d.get("thumbnail") or "").strip(),
+                            artist=str(d.get("artist") or d.get("creator") or "").strip(),
+                            uploader=str(d.get("uploader") or d.get("channel") or "").strip(),
+                            album=str(d.get("album") or "").strip(),
+                            release_date=self._format_yt_date(raw_date),
+                            track=str(d.get("track") or "").strip(),
+                        )
+                    )
                 except Exception:
                     continue
 
@@ -105,7 +251,11 @@ class MusicDownloader:
 
             if proc.returncode != 0:
                 err = stderr.decode("utf-8", errors="replace")[:300]
-                logger.warning(f"[MusicShare] yt-dlp search error: {err[:100]}")
+                logger.warning(f"[MusicShare] yt-dlp search error: {err[:120]}")
+            else:
+                logger.warning(
+                    f"[MusicShare] yt-dlp search returned no results: {query[:120]}"
+                )
             return []
         except asyncio.TimeoutError:
             logger.warning("[MusicShare] yt-dlp search timeout")
@@ -116,129 +266,264 @@ class MusicDownloader:
 
     @staticmethod
     def _parse_duration(dur: str) -> float:
-        if not dur: return 0.0
+        if not dur:
+            return 0.0
         dur = dur.strip()
-        try: return float(dur)
-        except ValueError: pass
+        try:
+            return float(dur)
+        except ValueError:
+            pass
         parts = dur.split(":")
-        if len(parts) == 3: return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-        if len(parts) == 2: return int(parts[0]) * 60 + float(parts[1])
+        try:
+            if len(parts) == 3:
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            if len(parts) == 2:
+                return int(parts[0]) * 60 + float(parts[1])
+        except ValueError:
+            return 0.0
         return 0.0
 
-    _NEGATIVE_KEYWORDS = re.compile(
-        r"\b(instrumental|karaoke|piano|cover|remix|tribute|acoustic|"
-        r"live|orchestral|backing\s*track|concert|unplugged|mix|edit|"
-        r"orchestra|quartet|trio|band\s*version|rehearsal|demo|nightcore|"
-        r"slowed|sped\s*up|vocal\s*only|off\s*vocal|minus\s*one)\b", re.IGNORECASE)
+    @classmethod
+    def _title_match_score(cls, title: str, artist: str, cand: Candidate) -> float:
+        """Compare target song/artist against candidate title, track, artist, and uploader."""
+        target = re.sub(r"[^\w\s]", " ", (title or "").lower()).strip()
+        cand_title = re.sub(r"[^\w\s]", " ", (cand.title or "").lower()).strip()
+        cand_track = re.sub(r"[^\w\s]", " ", (cand.track or "").lower()).strip()
+        if not target or (not cand_title and not cand_track):
+            return 0.0
+
+        def _sim(a: str, b: str) -> float:
+            if not a or not b:
+                return 0.0
+            return max(rfuzz.token_set_ratio(a, b), rfuzz.partial_ratio(a, b)) / 100.0
+
+        title_score = max(_sim(target, cand_title), _sim(target, cand_track))
+
+        if artist:
+            artist_target = re.sub(r"[^\w\s]", " ", artist.lower()).strip()
+            cleaned_uploader = cls._clean_uploader(cand.uploader)
+            artist_haystack = re.sub(
+                r"[^\w\s]",
+                " ",
+                f"{cand.title} {cand.artist} {cleaned_uploader}".lower(),
+            ).strip()
+            artist_score = _sim(artist_target, artist_haystack)
+            return 0.80 * title_score + 0.20 * artist_score
+        return title_score
 
     @classmethod
-    def _pick_best(cls, candidates, expected_secs, threshold_pct, original_title):
-        if not candidates: return None
-        has_duration = expected_secs > 0
-        max_deviation = (100 - threshold_pct) / 100.0
-        clean_orig = original_title.lower().strip()
-        best, best_score = None, -999.0
+    def _score_candidates(
+        cls,
+        candidates: List[Candidate],
+        expected_secs: float,
+        threshold_pct: int,
+        title: str,
+        artist: str = "",
+    ):
+        """Score candidates with title/artist matching, duration, studio bonus, and variant penalty."""
+        max_deviation = max(0.0, (100 - threshold_pct) / 100.0)
+        query_ctx = f"{title} {artist}".strip()
+        scored = []
+
         for cand in candidates:
-            if has_duration:
+            title_score = cls._title_match_score(title, artist, cand)
+
+            # Duration score
+            if expected_secs > 0 and cand.duration > 0:
                 deviation = abs(cand.duration - expected_secs) / expected_secs
-                if deviation > max_deviation: continue
-                dur_score = 1.0 - deviation
+                dur_score = max(0.0, 1.0 - deviation)
+                if deviation > max_deviation:
+                    dur_score *= 0.4
             else:
-                dur_score = 0.5
-            cand_title = cand.title.lower().strip()
-            title_score = rfuzz.partial_ratio(clean_orig, cand_title) / 100.0
-            neg_penalty = 0.0
-            if (not cls._NEGATIVE_KEYWORDS.search(clean_orig) and
-                    cls._NEGATIVE_KEYWORDS.search(cand_title)):
-                neg_penalty = 0.5
-            total = 0.5 * dur_score + 0.5 * title_score - neg_penalty
-            if total > best_score: best_score, best = total, cand
-        return best
+                if 45 <= cand.duration <= 540:
+                    dur_score = 0.6
+                elif cand.duration < 35 or cand.duration > 900:
+                    dur_score = 0.2
+                else:
+                    dur_score = 0.45
+
+            # Context-aware variant penalty (English + Chinese)
+            # Group-level check so e.g. querying "live" allows "Live 演唱会现场",
+            # while still penalizing unrelated hard variants (instrumental/cover).
+            penalty = 0.0
+            if (
+                cls._HARD_VARIANT_RE.search(cand.title)
+                and not cls._HARD_VARIANT_RE.search(query_ctx)
+            ):
+                penalty += 0.35
+            elif (
+                cls._SOFT_VARIANT_RE.search(cand.title)
+                and not cls._SOFT_VARIANT_RE.search(query_ctx)
+            ):
+                penalty += 0.12
+
+            # Official studio signal bonus
+            bonus = 0.0
+            if (
+                cand.uploader.strip().endswith(" - Topic")
+                or bool(cand.track)
+                or "official audio" in cand.title.lower()
+            ):
+                bonus = 0.06
+
+            total = 0.78 * title_score + 0.22 * dur_score + bonus - penalty
+            scored.append((total, title_score, cand))
+
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return scored
+
+    @classmethod
+    def _pick_best(
+        cls,
+        candidates: List[Candidate],
+        expected_secs: float,
+        threshold_pct: int,
+        original_title: str,
+        original_artist: str = "",
+    ):
+        scored = cls._score_candidates(
+            candidates, expected_secs, threshold_pct,
+            original_title, original_artist,
+        )
+        return scored[0][2] if scored else None
 
     async def _download(
-        self, cand: Candidate, download_dir: Path,
-        original_title: str = "", original_artist: str = "",
+        self,
+        cand: Candidate,
+        download_dir: Path,
+        original_title: str = "",
+        original_artist: str = "",
     ) -> Tuple[Optional[Path], str]:
-        """Download audio for a candidate.
-
-        1. Try direct YouTube ID download
-        2. Fallback: ytsearch with original title+artist
-        """
-        output_template = str(download_dir / "%(title)s.%(ext)s")
-        python_exe = self._find_python()
-        if not python_exe: return None, "未找到 Python 解释器"
-
-        # Try direct YouTube ID download first
-        if cand.yt_id:
-            query = f"https://www.youtube.com/watch?v={cand.yt_id}"
-            filepath, err = await self._ytdlp_download(query, output_template)
-            if filepath:
-                return filepath, ""
-            logger.info(
-                f"[MusicShare] ID download failed ({err[:60]}), falling back to search"
-            )
-
-        # Fallback: search by original title+artist (not candidate title)
-        fallback_query = f"{original_title} {original_artist}".strip()
-        if not fallback_query:
-            fallback_query = cand.title
-        fallback_query = re.sub(r'[<>|"&!$`]', "", fallback_query).strip()
-
-        logger.info(
-            f"[MusicShare] Retrying with ytsearch3: {fallback_query[:60]}"
+        return await self.download_candidate(
+            cand, download_dir,
+            original_title=original_title,
+            original_artist=original_artist,
         )
-        query = f"ytsearch3:{fallback_query}"
-        filepath, err = await self._ytdlp_download(query, output_template)
-        if filepath:
-            return filepath, ""
-        return None, err or "下载失败"
 
     async def _ytdlp_download(
-        self, query: str, output_template: str,
+        self,
+        query: str,
+        output_template: str,
+        run_tag: str = "",
     ) -> Tuple[Optional[Path], str]:
-        """Download via yt-dlp.  Uses -x (extract audio) without forcing
-        a specific codec, letting yt-dlp pick the best available format."""
+        """Download via yt-dlp and convert to the configured audio format."""
         python_exe = self._find_python()
-        if not python_exe: return None, "未找到 Python 解释器"
+        if not python_exe:
+            return None, "未找到 Python 解释器"
 
-        cmd = [python_exe, "-m", "yt_dlp", query,
-               "--no-playlist", "--no-warnings",
-               "-x",  # extract audio (let yt-dlp choose best codec)
-               f"--audio-quality={self.config.audio_quality()}K",
-               "--max-filesize", f"{self.config.max_file_size_mb()}M",
-               "--output", output_template, "--no-progress",
-               "--ignore-no-formats-error",
-               "--print", "after_move:filepath"]
+        audio_format = (self.config.audio_format() or "mp3").lower()
+        if audio_format not in ("mp3", "m4a", "opus"):
+            audio_format = "mp3"
+
+        cmd = [
+            python_exe, "-m", "yt_dlp", query,
+            "--no-playlist", "--no-warnings",
+            "-x",
+            "--audio-format", audio_format,
+            f"--audio-quality={self.config.audio_quality()}K",
+            "--output", output_template, "--no-progress",
+            "--ignore-no-formats-error",
+            "--socket-timeout", "15",
+            "--retries", "3",
+            "--fragment-retries", "3",
+            "--print", "after_move:filepath",
+        ]
+
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            cmd.extend(["--ffmpeg-location", ffmpeg])
+
         proxy = self.config.proxy()
-        if proxy: cmd.extend(["--proxy", proxy])
+        if proxy:
+            cmd.extend(["--proxy", proxy])
+
+        started_at = time.time()
         try:
-            proc = await asyncio.create_subprocess_exec(*cmd,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
             stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=self.config.search_timeout() * 2)
+                proc.communicate(),
+                timeout=max(self.config.search_timeout() * 2, 120),
+            )
             if proc.returncode != 0:
-                err = stderr.decode("utf-8", errors="replace")[:200]
-                if "bot" in err.lower() or "login" in err.lower():
-                    return None, "下载失败: YouTube 反爬拦截，请检查代理"
-                return None, f"下载失败: {err[:80]}"
+                err = stderr.decode("utf-8", errors="replace").strip()
+                logger.error(
+                    f"[MusicShare] yt-dlp download failed: {query[:120]} | "
+                    f"{err[-800:]}"
+                )
+                low = err.lower()
+                if "http error 403" in low or "forbidden" in low:
+                    return None, "下载失败: YouTube 返回 403（反爬/签名失效），请升级 yt-dlp 或配置代理/cookies"
+                if (
+                    "sign in to confirm" in low
+                    or "not a bot" in low
+                    or "login" in low
+                ):
+                    return None, "下载失败: YouTube 要求登录验证，请配置代理或 cookies"
+                if "ffmpeg" in low or "ffprobe" in low:
+                    return None, "下载失败: 容器内 ffmpeg 不可用，无法转换音频"
+                last = self._last_error_line(err)
+                return None, f"下载失败: {last or 'yt-dlp 退出码非 0'}"
+
             stdout_text = stdout.decode("utf-8", errors="replace").strip()
             if stdout_text:
-                fp = Path(stdout_text.split("\n")[-1].strip())
-                if fp.exists(): return fp, ""
+                fp = Path(stdout_text.splitlines()[-1].strip())
+                if fp.exists() and fp.stat().st_size > 0:
+                    return fp, ""
+
+            # Fallback: scan output directory scoped by run_tag to prevent collisions
+            out_dir = Path(output_template).parent
+            audio_exts = (".mp3", ".m4a", ".opus", ".webm", ".aac", ".flac", ".wav")
+            if out_dir.exists():
+                files = [
+                    p for p in out_dir.iterdir()
+                    if p.is_file()
+                    and p.suffix.lower() in audio_exts
+                    and p.stat().st_size > 0
+                    and (not run_tag or p.name.startswith(run_tag))
+                    and p.stat().st_mtime >= started_at - 5
+                ]
+                if files:
+                    fp = max(files, key=lambda p: p.stat().st_mtime)
+                    logger.warning(
+                        f"[MusicShare] yt-dlp did not print filepath, "
+                        f"using newest file: {fp.name}"
+                    )
+                    return fp, ""
             return None, "下载完成但未找到文件"
         except asyncio.TimeoutError:
             return None, "下载超时，请检查网络/代理"
         except Exception as e:
+            logger.error(f"[MusicShare] yt-dlp download exception: {e}")
             return None, f"下载异常: {e}"
+
+    @staticmethod
+    def _last_error_line(text: str) -> str:
+        """Return the most relevant (last non-empty) yt-dlp error line."""
+        for raw in reversed(text.splitlines()):
+            line = raw.strip()
+            if not line:
+                continue
+            if line.upper().startswith("ERROR:"):
+                line = line[6:].strip()
+            return line[:200]
+        return ""
 
     @staticmethod
     def _find_python() -> Optional[str]:
         import sys
-        try: return sys.executable
-        except: return None
+        try:
+            return sys.executable
+        except Exception:
+            return None
 
     @staticmethod
     def clean_file(fp: Path) -> None:
         try:
-            if fp.exists(): fp.unlink()
-        except: pass
+            if fp.exists():
+                fp.unlink()
+        except Exception:
+            pass
