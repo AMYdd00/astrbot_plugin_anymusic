@@ -42,9 +42,8 @@ PANEL_W = PANEL_RIGHT - PANEL_LEFT      # 556
 PANEL_CX = PANEL_LEFT + PANEL_W / 2.0   # 782.0
 
 CONTENT_TOP = 56
-CONTENT_BOTTOM = 428
-FOOTER_BAR_Y = 446
-FOOTER_TEXT_Y = 468
+CONTENT_BOTTOM = 436
+FOOTER_TEXT_Y = 466
 
 # ── Colours & Platform Styles ────────────────────────────────────────
 TITLE_COLOR = (250, 251, 255, 255)
@@ -914,26 +913,14 @@ async def make_info_card(
             draw.text((vx, vy), vt, font=font_val, fill=VALUE_COLOR)
             y += meta_row_h
 
-    # 6. Subtle decorative footer (alpha-composited glass progress bar + brand signature)
-    bar_w = 196
-    bar_h = 4
-    bar_x = int(round(PANEL_CX - bar_w / 2.0))
-    bar_y = FOOTER_BAR_Y
-    bar_layer = Image.new("RGBA", (CARD_W, CARD_H), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(bar_layer)
-    bd.rounded_rectangle(
-        (bar_x, bar_y, bar_x + bar_w, bar_y + bar_h),
-        radius=2,
-        fill=(255, 255, 255, 42),
+    # 6. Subtle symmetric footer (faded glass hairline + brand signature)
+    _draw_faded_divider(
+        canvas,
+        int(round(PANEL_CX - 110)),
+        int(round(PANEL_CX + 110)),
+        444,
+        alpha_peak=32,
     )
-    fill_w = int(round(bar_w * 0.38))
-    bd.rounded_rectangle(
-        (bar_x, bar_y, bar_x + fill_w, bar_y + bar_h),
-        radius=2,
-        fill=(*accent_rgb, 230),
-    )
-    canvas = Image.alpha_composite(canvas, bar_layer)
-
     draw = ImageDraw.Draw(canvas)
     font_footer = _load_font(14, bold=True)
     _draw_centered_text(

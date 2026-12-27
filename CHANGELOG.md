@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [1.1.2] - 2026-12-28
+
+### Fixed
+- **修复 QQ / OneBot v11 语音发送报 `未安装或未启用 FFmpeg 插件`**：
+  - AstrBot v4.30.5 的 `Record` 会将 MP3 原样发出（非 MP3 则转 WAV），导致未装 FFmpeg 插件的协议端（如 LuckyLilliaBot）直接拒收（`retcode=1200`）。
+  - 现在插件在 `aiocqhttp` 下自动利用容器内 `ffmpeg` + `pysilk`/`pilk` 异步预编码为 **原生 Tencent SILK v3（`\x02#!SILK_V3`）** 后直发，协议端零依赖即可发出原生 QQ 语音。
+- **修复语音发送失败时自动回退文件逻辑失效**：
+  - 将封面卡片与音频发送改为直接 `await event.send(...)` / `await event._dispatch_send(...)`，不再通过 `yield` 延迟抛出，使 `try...except` 真正捕获 `ActionFailed` 并在失败时自动回退发送音频文件（支持 `upload_group_file` / `upload_private_file` 二次兜底）。
+- **移除卡片底部容易误解的静态红灰进度条**：改为对称渐隐玻璃细线与居中的 `ANYMUSIC · ASTRBOT` 水印。
+
 ## [1.1.1] - 2026-12-27
 
 ### Fixed

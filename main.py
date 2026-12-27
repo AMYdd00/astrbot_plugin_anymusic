@@ -9,8 +9,11 @@ import asyncio
 import json
 import os
 import re as _re
+import shutil
 import time
 import uuid
+import wave
+from io import BytesIO
 from pathlib import Path
 from typing import Optional
 
@@ -42,7 +45,7 @@ from .utils import (
 )
 
 
-@register("astrbot_plugin_anymusic", "AMYdd00", "AnyMusic", "1.1.1")
+@register("astrbot_plugin_anymusic", "AMYdd00", "AnyMusic", "1.1.2")
 class MusicSharePlugin(Star):
     """Auto-detect music links & LLM song search / voice recognition tool."""
 
@@ -829,7 +832,147 @@ class MusicSharePlugin(Star):
             logger.error(f"[MusicShare] ACRCloud recognition error: {e}")
             return None, None
 
-    # ── Helpers: sending responses ───────────────────────────────────────
+    # ── Helpers: SILK encoding & direct sending ──────────────────────────
+
+    @staticmethod
+    def _is_aiocqhttp(event) -> bool:
+        return hasattr(event, "bot") and hasattr(event, "_dispatch_send")
+
+    @staticmethod
+    def _pcm_wav_to_silk_sync(wav_path: str, silk_path: str) -> float:
+        """Encode a 24kHz mono 16-bit PCM WAV file to Tencent SILK v3."""
+        try:
+            import pysilk
+
+            with wave.open(wav_path, "rb") as wav:
+                rate = wav.getframerate()
+                pcm_data = wav.readframes(wav.getnframes())
+            input_io = BytesIO(pcm_data)
+            output_io = BytesIO()
+            pysilk.encode(input_io, output_io, rate, rate, tencent=True)
+            data = output_io.getvalue()
+            if not data:
+                return 0.0
+            with open(silk_path, "wb") as f:
+                f.write(data)
+            return len(pcm_data) / (2 * rate) if rate else 0.0
+        except ImportError:
+            import pilk
+
+            dur_ms = pilk.encode(wav_path, silk_path, pcm_rate=24000, tencent=True)
+            return (dur_ms or 0) / 1000.0
+
+    async def _encode_to_tencent_silk(self, audio_file: Path) -> Optional[Path]:
+        """Transcode audio to 24kHz mono PCM WAV via ffmpeg, then encode to Tencent SILK v3."""
+        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+        wav_path = audio_file.with_name(f"{audio_file.stem}_silk_tmp.wav")
+        silk_path = audio_file.with_name(f"{audio_file.stem}.silk")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg_bin, "-y", "-i", str(audio_file),
+                "-f", "wav", "-acodec", "pcm_s16le",
+                "-ar", "24000", "-ac", "1", "-vn",
+                str(wav_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+            if proc.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size == 0:
+                err_tail = stderr.decode("utf-8", errors="replace")[-300:]
+                logger.warning(f"[MusicShare] ffmpeg WAV 转码失败: {err_tail}")
+                return None
+
+            dur = await asyncio.to_thread(
+                self._pcm_wav_to_silk_sync, str(wav_path), str(silk_path)
+            )
+            if silk_path.exists() and silk_path.stat().st_size > 10:
+                logger.info(
+                    f"[MusicShare] 已预编码 SILK v3: {silk_path.name} "
+                    f"({silk_path.stat().st_size / 1024:.1f}KB, {dur:.1f}s)"
+                )
+                return silk_path
+            logger.warning("[MusicShare] SILK v3 编码输出为空")
+            return None
+        except Exception as e:
+            logger.warning(f"[MusicShare] SILK v3 编码失败: {e}")
+            silk_path.unlink(missing_ok=True)
+            return None
+        finally:
+            try:
+                wav_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    async def _send_aiocqhttp_raw(self, event, segments: list[dict]) -> None:
+        raw_event = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        gid = ""
+        try:
+            gid = str(event.get_group_id() or "")
+        except Exception:
+            gid = ""
+        is_group = bool(gid)
+        session_id = gid if is_group else str(event.get_sender_id() or "")
+        await event._dispatch_send(event.bot, raw_event, is_group, session_id, segments)
+
+    async def _send_voice_direct(self, event, audio_file: Path) -> None:
+        if self._is_aiocqhttp(event):
+            silk_file = await self._encode_to_tencent_silk(audio_file)
+            try:
+                if silk_file is not None:
+                    payload = file_to_base64(str(silk_file))
+                else:
+                    payload = file_to_base64(str(audio_file))
+                await self._send_aiocqhttp_raw(
+                    event, [{"type": "record", "data": {"file": payload}}]
+                )
+                return
+            finally:
+                if silk_file is not None:
+                    try:
+                        silk_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+        await event.send(event.chain_result([Record.fromFileSystem(str(audio_file))]))
+
+    async def _send_file_direct(
+        self, event, audio_file: Path, display_name: str
+    ) -> None:
+        if self._is_aiocqhttp(event):
+            file_b64 = file_to_base64(str(audio_file))
+            try:
+                await self._send_aiocqhttp_raw(
+                    event,
+                    [{"type": "file", "data": {"name": display_name, "file": file_b64}}],
+                )
+                return
+            except Exception as seg_err:
+                logger.warning(
+                    f"[MusicShare] file 消息段发送失败，尝试 upload_*_file API: {seg_err}"
+                )
+                gid = ""
+                try:
+                    gid = str(event.get_group_id() or "")
+                except Exception:
+                    gid = ""
+                if gid:
+                    target = int(gid) if gid.isdigit() else gid
+                    await event.bot.call_action(
+                        "upload_group_file",
+                        group_id=target,
+                        file=file_b64,
+                        name=display_name,
+                    )
+                else:
+                    uid_raw = str(event.get_sender_id() or "")
+                    target = int(uid_raw) if uid_raw.isdigit() else uid_raw
+                    await event.bot.call_action(
+                        "upload_private_file",
+                        user_id=target,
+                        file=file_b64,
+                        name=display_name,
+                    )
+                return
+        await event.send(event.chain_result([File(name=display_name, file=str(audio_file))]))
 
     async def _send_text(self, event, text: str):
         try:
@@ -861,11 +1004,9 @@ class MusicSharePlugin(Star):
             cards_dir.mkdir(parents=True, exist_ok=True)
             card_path = cards_dir / f"card_{uuid.uuid4().hex[:10]}.png"
             card.save(str(card_path), "PNG", optimize=True)
-            try:
-                yield event.set_result(
-                    event.chain_result([Image.fromFileSystem(str(card_path))])
-                )
-            except AttributeError:
+            if hasattr(event, "send"):
+                await event.send(event.chain_result([Image.fromFileSystem(str(card_path))]))
+            else:
                 yield "[已发送封面卡片]"
         except Exception as e:
             logger.error(f"[MusicShare] 封面卡片生成失败: {e}")
@@ -899,49 +1040,45 @@ class MusicSharePlugin(Star):
                 yield r
             return
 
+        if not hasattr(event, "send"):
+            self.downloader.clean_file(audio_file)
+            yield f"[已发送音频: {display_name}]"
+            return
+
         try:
             mode = force_mode or self.config_helper.send_mode()
-            record_sent = False
+            sent_any = False
 
             if mode in ("仅语音", "都发送"):
                 try:
-                    record = Record.fromFileSystem(str(audio_file))
-                    async for r in self._send_chain(event, [record]):
-                        yield r
-                    record_sent = True
+                    await self._send_voice_direct(event, audio_file)
+                    sent_any = True
                 except Exception as e:
-                    logger.warning(f"[MusicShare] Record 发送失败: {e}")
+                    logger.warning(f"[MusicShare] 语音发送失败: {e}")
                     if mode == "仅语音":
-                        logger.info("[MusicShare] 回退为发送文件")
+                        logger.info("[MusicShare] 自动回退为发送音频文件")
                         try:
-                            file_b64 = file_to_base64(str(audio_file))
-                            async for r in self._send_chain(
-                                event, [File(name=display_name, url=file_b64)]
-                            ):
-                                yield r
-                            record_sent = True
+                            await self._send_file_direct(event, audio_file, display_name)
+                            sent_any = True
                         except Exception as fe:
-                            logger.error(f"[MusicShare] 文件发送也失败: {fe}")
-                            async for r in self._send_text(event, f"发送失败: {fe}"):
+                            logger.error(f"[MusicShare] 文件回退发送也失败: {fe}")
+                            async for r in self._send_text(event, f"音频发送失败: {fe}"):
                                 yield r
                     else:
-                        logger.info("[MusicShare] Record 失败但仍会尝试发送 File")
+                        logger.info("[MusicShare] 语音发送失败，继续尝试发送文件")
 
             if mode in ("仅文件", "都发送"):
                 try:
-                    file_b64 = file_to_base64(str(audio_file))
-                    async for r in self._send_chain(
-                        event, [File(name=display_name, url=file_b64)]
-                    ):
-                        yield r
-                    record_sent = True
+                    await self._send_file_direct(event, audio_file, display_name)
+                    sent_any = True
                 except Exception as e:
                     logger.error(f"[MusicShare] File 发送失败: {e}")
-                    if not record_sent:
-                        async for r in self._send_text(event, f"发送失败: {e}"):
+                    if not sent_any:
+                        async for r in self._send_text(event, f"音频发送失败: {e}"):
                             yield r
 
-            logger.info(f"[MusicShare] 已发送: {display_name} (mode={mode})")
+            if sent_any:
+                logger.info(f"[MusicShare] 已发送: {display_name} (mode={mode})")
         except Exception as e:
             logger.error(f"[MusicShare] 发送失败: {e}")
             async for r in self._send_text(event, f"发送失败: {e}"):
