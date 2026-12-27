@@ -2,7 +2,7 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-Plugin-blue)](https://github.com/AstrBotDevs/AstrBot)
 [![License](https://img.shields.io/badge/License-AGPLv3-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.0-blueviolet)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.1.1-blueviolet)](CHANGELOG.md)
 
 ## 简介
 
@@ -96,6 +96,7 @@ pip install -r astrbot_plugin_anymusic/requirements.txt
 | 配置项 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
 | `proxy` | string | 空 | HTTP 代理地址，如 `http://127.0.0.1:7890` |
+| `cookies_file` | string | 空 | 可选 YouTube Netscape `cookies.txt` 路径；留空自动检测 `data/plugin_data/music_share/cookies.txt`，受限时自动回退 SoundCloud / Bilibili |
 | `download_dir` | string | `data/music` | 临时下载目录 |
 | `audio_format` | string | `mp3` | 音频格式 (`mp3` / `m4a` / `opus`) |
 | `audio_quality` | int | `192` | 音频质量 (kbps)，64~320 |

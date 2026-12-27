@@ -5,6 +5,12 @@
     "hint": "访问 Apple Music/Spotify/YouTube 的代理，如 http://127.0.0.1:7890。留空则不使用代理。",
     "default": ""
   },
+  "cookies_file": {
+    "type": "string",
+    "description": "YouTube Cookies 文件路径",
+    "hint": "可选。当 YouTube 提示机器人验证时，可填入 Netscape 格式 cookies.txt 路径（如 data/plugin_data/music_share/cookies.txt）；留空也会自动检测该默认路径，并在 YouTube 受限时自动回退到 SoundCloud / Bilibili 音源。",
+    "default": ""
+  },
   "download_dir": {
     "type": "string",
     "description": "下载目录",

@@ -492,10 +492,14 @@ def _make_diagonal_sheen(size: tuple[int, int]) -> Image.Image:
 
 def _ink_metrics(
     draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont
-) -> tuple[int, int, tuple[int, int, int, int]]:
-    """Return (ink_width, ink_height, bbox) for exact pixel centering."""
-    bbox = draw.textbbox((0, 0), text, font=font)
-    return bbox[2] - bbox[0], bbox[3] - bbox[1], bbox
+) -> tuple[int, int, tuple[float, float, float, float]]:
+    """Return (ink_width, ink_height, bbox) immune to ImageDraw monkey-patches."""
+    try:
+        bbox = font.getbbox(text)
+    except Exception:
+        bbox = draw.textbbox((0, 0), text, font=font)
+    b0, b1, b2, b3 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+    return int(math.ceil(b2 - b0)), int(math.ceil(b3 - b1)), (b0, b1, b2, b3)
 
 
 def _draw_centered_text(
@@ -509,9 +513,12 @@ def _draw_centered_text(
     """Draw text dead-centered on (cx, cy) using its actual rendered ink bounds."""
     if not text:
         return
-    tb = draw.textbbox((0, 0), text, font=font)
-    tx = cx - (tb[0] + tb[2]) / 2.0
-    ty = cy - (tb[1] + tb[3]) / 2.0
+    try:
+        tb = font.getbbox(text)
+    except Exception:
+        tb = draw.textbbox((0, 0), text, font=font)
+    tx = int(round(cx - (float(tb[0]) + float(tb[2])) / 2.0))
+    ty = int(round(cy - (float(tb[1]) + float(tb[3])) / 2.0))
     draw.text((tx, ty), text, font=font, fill=fill)
 
 
@@ -617,12 +624,18 @@ def _render_platform_badge(
     pad_x_2x = 18 * scale
     pill_h_2x = pill_h * scale
 
-    content_w_2x = dot_d_2x + dot_gap_2x + ink_w_2x
-    pill_w_2x = max(124 * scale, content_w_2x + pad_x_2x * 2)
+    content_w_2x = int(dot_d_2x + dot_gap_2x + ink_w_2x)
+    pill_w_2x = int(math.ceil(max(124 * scale, content_w_2x + pad_x_2x * 2)))
+    if pill_w_2x % 2:
+        pill_w_2x += 1
 
     # Extra margin around pill for soft outer glow around the brand dot
-    margin_2x = 6 * scale
-    img = Image.new("RGBA", (pill_w_2x + margin_2x * 2, pill_h_2x + margin_2x * 2), (0, 0, 0, 0))
+    margin_2x = int(6 * scale)
+    img = Image.new(
+        "RGBA",
+        (int(pill_w_2x + margin_2x * 2), int(pill_h_2x + margin_2x * 2)),
+        (0, 0, 0, 0),
+    )
     draw = ImageDraw.Draw(img)
 
     x0 = margin_2x
@@ -676,11 +689,11 @@ def _render_platform_badge(
 
     # Dead-center text using exact ink bounds (eliminates Noto Sans SC baseline drop)
     text_left = content_left + dot_d_2x + dot_gap_2x
-    tx = text_left - tb_2x[0]
-    ty = pill_cy - (tb_2x[1] + tb_2x[3]) / 2.0
+    tx = int(round(text_left - tb_2x[0]))
+    ty = int(round(pill_cy - (tb_2x[1] + tb_2x[3]) / 2.0))
     draw.text((tx, ty), label, font=font_2x, fill=(248, 250, 255, 245))
 
-    return img.resize((img.width // scale, img.height // scale), Image.LANCZOS)
+    return img.resize((int(img.width // scale), int(img.height // scale)), Image.LANCZOS)
 
 
 def _draw_faded_divider(
@@ -895,9 +908,9 @@ async def make_info_card(
             canvas.alpha_composite(chip_img, (col_x, int(round(y))))
 
             draw = ImageDraw.Draw(canvas)
-            vb = draw.textbbox((0, 0), vt, font=font_val)
-            vx = col_x + chip_w + chip_gap - vb[0]
-            vy = row_cy - (vb[1] + vb[3]) / 2.0
+            vb = font_val.getbbox(vt)
+            vx = int(round(col_x + chip_w + chip_gap - float(vb[0])))
+            vy = int(round(row_cy - (float(vb[1]) + float(vb[3])) / 2.0))
             draw.text((vx, vy), vt, font=font_val, fill=VALUE_COLOR)
             y += meta_row_h
 

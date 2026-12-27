@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [1.1.1] - 2026-12-27
+
+### Fixed
+- **修复与 `astrbot_plugin_bangumi` 的 `ImageDraw.textbbox` 补丁冲突**：`bangumi` 全局 monkey-patch 了 `PIL.ImageDraw.ImageDraw.textbbox` 返回 float 坐标，导致 `cover_card.py` 调用 `Image.new(...)` 抛出 `'float' object cannot be interpreted as an integer`。改为直接优先调用 `font.getbbox()` 并将所有尺寸/坐标显式转为 `int`。
+- **修复 `yt-dlp` 搜索在无 JS 运行时环境下返回空结果**：`ytsearch5 --dump-json` 在 `VISIONOS` 回退模式下顶层 `duration` 为 `null`，导致所有候选被 `if dur <= 0: continue` 丢弃。改为 `--flat-playlist --dump-json` 秒级返回完整时长与缩略图元数据。
+- **新增 YouTube 机器人验证自动多音源回退**：当 YouTube 要求登录验证或返回 403 且未配置 cookies 时，自动并发搜索 **SoundCloud + Bilibili**（B站直连不走代理），按时长与歌名/歌手评分自动回退下载最佳匹配原曲。
+- **新增可选 `cookies_file` 配置**：支持显式配置或自动检测 `data/plugin_data/music_share/cookies.txt`。
+- **统一 LF 行尾**：新增 `.gitattributes` 并规范全部源码为 LF，避免 Windows 环境下产生双重空行。
+
 ## [1.1.0] - 2026-12-27
 
 ### Added

@@ -1,4 +1,4 @@
-"""Configuration helper for astrbot_plugin_music_share."""
+"""Configuration helper for astrbot_plugin_anymusic."""
 
 from pathlib import Path
 
@@ -19,6 +19,21 @@ class ConfigHelper:
     # ---- proxy ----
     def proxy(self) -> str:
         return str(self._cfg("proxy", "") or "").strip()
+
+    # ---- cookies ----
+    def cookies_file(self) -> str:
+        configured = str(self._cfg("cookies_file", "") or "").strip()
+        if configured:
+            p = Path(configured)
+            if p.is_file() and p.stat().st_size > 0:
+                return str(p)
+        for fallback in (
+            Path("data/plugin_data/music_share/cookies.txt"),
+            Path("/AstrBot/data/plugin_data/music_share/cookies.txt"),
+        ):
+            if fallback.is_file() and fallback.stat().st_size > 0:
+                return str(fallback)
+        return ""
 
     # ---- download ----
     def download_dir(self) -> str:
@@ -76,4 +91,3 @@ class ConfigHelper:
 
     def acrcloud_access_secret(self) -> str:
         return str(self._cfg("acrcloud_access_secret", "") or "").strip()
-

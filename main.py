@@ -42,7 +42,7 @@ from .utils import (
 )
 
 
-@register("astrbot_plugin_anymusic", "AMYdd00", "AnyMusic", "1.1.0")
+@register("astrbot_plugin_anymusic", "AMYdd00", "AnyMusic", "1.1.1")
 class MusicSharePlugin(Star):
     """Auto-detect music links & LLM song search / voice recognition tool."""
 
@@ -366,7 +366,11 @@ class MusicSharePlugin(Star):
                 return None
             data = json.loads(stdout.decode("utf-8", errors="replace"))
             dur = data.get("duration", 0) or 0
-            dur_str = self._format_duration(dur) if dur else ""
+            dur_str = (
+                self._format_duration(dur)
+                if dur
+                else str(data.get("duration_string") or "").strip()
+            )
             raw_artist = (
                 data.get("artist")
                 or data.get("creator")

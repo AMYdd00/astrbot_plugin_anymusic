@@ -1,4 +1,4 @@
-"""Music search & download wrapper (yt-dlp)."""
+"""Music search & download wrapper (yt-dlp with flat YouTube search & SoundCloud/Bilibili fallback)."""
 
 import asyncio
 import json
@@ -28,6 +28,7 @@ class Candidate:
     album: str = ""
     release_date: str = ""
     track: str = ""
+    url: str = ""
 
 
 class MusicDownloader:
@@ -71,6 +72,20 @@ class MusicDownloader:
     def _sanitize_query(text: str) -> str:
         return re.sub(r'[<>|"&!$`]', "", text or "").strip()
 
+    @staticmethod
+    def _extract_thumbnail(d: dict, yt_id: str = "") -> str:
+        thumb = str(d.get("thumbnail") or "").strip()
+        if thumb:
+            return thumb
+        thumbs = d.get("thumbnails")
+        if isinstance(thumbs, list):
+            for item in reversed(thumbs):
+                if isinstance(item, dict) and item.get("url"):
+                    return str(item["url"]).strip()
+        if yt_id:
+            return f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
+        return ""
+
     async def select_candidate(
         self,
         title: str,
@@ -79,13 +94,20 @@ class MusicDownloader:
         match_threshold: int = 97,
         llm_picker=None,
     ) -> Tuple[Optional[Candidate], str]:
-        """Search YouTube and select the best-matching Candidate without downloading."""
+        """Search YouTube (fast flat search) with SoundCloud/Bilibili fallback."""
         query = self._sanitize_query(f"{title} {artist}")
         if not query:
             return None, "搜索关键词为空"
 
         expected_secs = self._parse_duration(expected_duration)
         candidates = await self._search(query)
+
+        if not candidates:
+            logger.info(
+                f"[MusicShare] YouTube search empty, trying SoundCloud/Bilibili: {query[:80]}"
+            )
+            candidates = await self._search_fallback_sources(query)
+
         if not candidates:
             return None, f"未搜到匹配结果: {query}"
 
@@ -124,7 +146,8 @@ class MusicDownloader:
             )
 
         logger.info(
-            f"[MusicShare] Selected: {best.title!r} | artist={best.artist or best.uploader!r} "
+            f"[MusicShare] Selected: {best.title!r} | source={best.source} | "
+            f"artist={best.artist or best.uploader!r} "
             f"({best.duration}s vs expected {expected_secs}s, "
             f"score={scored[0][0]:.3f}, llm={int(selected_by_llm)})"
         )
@@ -137,35 +160,83 @@ class MusicDownloader:
         original_title: str = "",
         original_artist: str = "",
     ) -> Tuple[Optional[Path], str]:
-        """Download audio for a pre-selected Candidate using a collision-free filename."""
+        """Download audio for a pre-selected Candidate with automatic multi-source fallback."""
         download_dir.mkdir(parents=True, exist_ok=True)
         run_tag = uuid.uuid4().hex[:8]
         output_template = str(download_dir / f"{run_tag}_%(id)s.%(ext)s")
 
-        # 1. Try direct YouTube ID download first
-        if cand.yt_id:
-            url = f"https://www.youtube.com/watch?v={cand.yt_id}"
-            filepath, err = await self._ytdlp_download(url, output_template, run_tag=run_tag)
+        # 1. Try direct candidate URL (or YouTube watch URL) first
+        target_url = cand.url or (
+            f"https://www.youtube.com/watch?v={cand.yt_id}" if cand.yt_id else ""
+        )
+        last_err = ""
+        if target_url:
+            filepath, err = await self._ytdlp_download(
+                target_url,
+                output_template,
+                run_tag=run_tag,
+                use_proxy=(cand.source != "bilibili"),
+            )
             if filepath:
                 return filepath, ""
+            last_err = err
             logger.info(
-                f"[MusicShare] ID download failed ({err[:80]}), falling back to search"
+                f"[MusicShare] Direct download failed ({cand.source}: {err[:90]}), "
+                f"trying fallback sources"
             )
 
-        # 2. Fallback: search by original title + artist
         fallback_query = self._sanitize_query(f"{original_title} {original_artist}")
         if not fallback_query:
             fallback_query = self._sanitize_query(cand.title)
         if not fallback_query:
-            return None, "下载失败且无有效回退关键词"
+            return None, last_err or "下载失败且无有效回退关键词"
 
-        logger.info(f"[MusicShare] Retrying with ytsearch5: {fallback_query[:60]}")
-        filepath, err = await self._ytdlp_download(
-            f"ytsearch5:{fallback_query}", output_template, run_tag=run_tag
-        )
-        if filepath:
-            return filepath, ""
-        return None, err or "下载失败"
+        # 2. If YouTube failed (e.g. bot check / 403), search SoundCloud & Bilibili
+        if cand.source == "yt-dlp":
+            fb_candidates = await self._search_fallback_sources(fallback_query)
+            if fb_candidates:
+                fb_scored = self._score_candidates(
+                    fb_candidates,
+                    expected_secs=cand.duration,
+                    threshold_pct=self.config.match_threshold(),
+                    title=original_title or cand.title,
+                    artist=original_artist or cand.artist,
+                )
+                qualified = [
+                    item for item in fb_scored if item[1] >= 0.45 and item[2].url
+                ][:2]
+                for total, title_score, fb in qualified:
+                    logger.info(
+                        f"[MusicShare] YouTube blocked/failed, falling back to {fb.source}: "
+                        f"{fb.title!r} ({fb.duration}s, score={total:.3f}, title={title_score:.2f})"
+                    )
+                    fb_tag = uuid.uuid4().hex[:8]
+                    fb_template = str(download_dir / f"{fb_tag}_%(id)s.%(ext)s")
+                    filepath, err = await self._ytdlp_download(
+                        fb.url,
+                        fb_template,
+                        run_tag=fb_tag,
+                        use_proxy=(fb.source != "bilibili"),
+                    )
+                    if filepath:
+                        return filepath, ""
+                    last_err = err or last_err
+
+            # 3. Last resort: try ytsearch5 if cookies exist or non-bot failure
+            logger.info(f"[MusicShare] Retrying with ytsearch5: {fallback_query[:60]}")
+            yt_tag = uuid.uuid4().hex[:8]
+            yt_template = str(download_dir / f"{yt_tag}_%(id)s.%(ext)s")
+            filepath, err = await self._ytdlp_download(
+                f"ytsearch5:{fallback_query}",
+                yt_template,
+                run_tag=yt_tag,
+                use_proxy=True,
+            )
+            if filepath:
+                return filepath, ""
+            return None, err or last_err or "下载失败"
+
+        return None, last_err or "下载失败"
 
     async def search_and_download(
         self,
@@ -194,20 +265,21 @@ class MusicDownloader:
         )
 
     async def _search(self, query: str) -> List[Candidate]:
-        """Search YouTube via yt-dlp ytsearch5 and populate rich metadata."""
+        """Fast YouTube search using --flat-playlist to preserve durations without JS runtime."""
         python_exe = self._find_python()
         if not python_exe:
             return []
 
         cmd = [
             python_exe, "-m", "yt_dlp", f"ytsearch5:{query}",
-            "--dump-json", "--no-warnings", "--no-playlist",
-            "--skip-download", "--quiet",
-            "--ignore-no-formats-error",
+            "--flat-playlist", "--dump-json", "--no-warnings", "--quiet",
         ]
         proxy = self.config.proxy()
         if proxy:
             cmd.extend(["--proxy", proxy])
+        cookies = self.config.cookies_file()
+        if cookies:
+            cmd.extend(["--cookies", cookies])
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -225,22 +297,33 @@ class MusicDownloader:
                     continue
                 try:
                     d = json.loads(line)
-                    dur = float(d.get("duration", 0) or 0)
-                    if dur <= 0:
+                    if d.get("live_status") in ("is_live", "is_upcoming"):
                         continue
+                    yt_id = str(d.get("id") or "").strip()
+                    url = (
+                        f"https://www.youtube.com/watch?v={yt_id}"
+                        if yt_id
+                        else str(d.get("webpage_url") or d.get("url") or "").strip()
+                    )
+                    if not yt_id and not url:
+                        continue
+                    dur = float(d.get("duration") or 0) or self._parse_duration(
+                        str(d.get("duration_string") or "")
+                    )
                     raw_date = d.get("release_date") or d.get("upload_date") or ""
                     candidates.append(
                         Candidate(
                             duration=dur,
                             title=str(d.get("title") or "").strip(),
                             source="yt-dlp",
-                            yt_id=str(d.get("id") or "").strip(),
-                            cover_url=str(d.get("thumbnail") or "").strip(),
+                            yt_id=yt_id,
+                            cover_url=self._extract_thumbnail(d, yt_id),
                             artist=str(d.get("artist") or d.get("creator") or "").strip(),
                             uploader=str(d.get("uploader") or d.get("channel") or "").strip(),
                             album=str(d.get("album") or "").strip(),
                             release_date=self._format_yt_date(raw_date),
                             track=str(d.get("track") or "").strip(),
+                            url=url,
                         )
                     )
                 except Exception:
@@ -263,6 +346,91 @@ class MusicDownloader:
         except Exception as e:
             logger.warning(f"[MusicShare] yt-dlp search exception: {e}")
             return []
+
+    async def _search_with_prefix(
+        self, prefix: str, query: str, use_proxy: bool = True
+    ) -> List[Candidate]:
+        """Search an alternative yt-dlp extractor (e.g. scsearch5, bilisearch5)."""
+        python_exe = self._find_python()
+        if not python_exe:
+            return []
+
+        source_name = "soundcloud" if prefix.startswith("sc") else (
+            "bilibili" if prefix.startswith("bili") else prefix
+        )
+        cmd = [
+            python_exe, "-m", "yt_dlp", f"{prefix}:{query}",
+            "--dump-json", "--no-warnings", "--no-playlist",
+            "--skip-download", "--quiet", "--ignore-no-formats-error",
+        ]
+        if use_proxy:
+            proxy = self.config.proxy()
+            if proxy:
+                cmd.extend(["--proxy", proxy])
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(
+                proc.communicate(), timeout=max(self.config.search_timeout(), 20)
+            )
+            candidates: List[Candidate] = []
+            output = stdout.decode("utf-8", errors="replace").strip()
+            for line in output.split("\n"):
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                    cid = str(d.get("id") or "").strip()
+                    raw_url = str(d.get("webpage_url") or d.get("url") or "").strip()
+                    if not raw_url and source_name == "bilibili" and cid:
+                        raw_url = f"https://www.bilibili.com/video/{cid}"
+                    if not raw_url:
+                        continue
+                    dur = float(d.get("duration") or 0) or self._parse_duration(
+                        str(d.get("duration_string") or "")
+                    )
+                    raw_date = d.get("release_date") or d.get("upload_date") or ""
+                    candidates.append(
+                        Candidate(
+                            duration=dur,
+                            title=str(d.get("title") or "").strip(),
+                            source=source_name,
+                            yt_id=cid,
+                            cover_url=self._extract_thumbnail(d),
+                            artist=str(d.get("artist") or d.get("creator") or "").strip(),
+                            uploader=str(d.get("uploader") or d.get("channel") or "").strip(),
+                            album=str(d.get("album") or "").strip(),
+                            release_date=self._format_yt_date(raw_date),
+                            track=str(d.get("track") or "").strip(),
+                            url=raw_url,
+                        )
+                    )
+                except Exception:
+                    continue
+            return candidates
+        except asyncio.TimeoutError:
+            logger.warning(f"[MusicShare] {source_name} fallback search timeout")
+            return []
+        except Exception as e:
+            logger.warning(f"[MusicShare] {source_name} fallback search error: {e}")
+            return []
+
+    async def _search_fallback_sources(self, query: str) -> List[Candidate]:
+        """Search SoundCloud and Bilibili concurrently as cookie-free fallback sources."""
+        results = await asyncio.gather(
+            self._search_with_prefix("scsearch5", query, use_proxy=True),
+            self._search_with_prefix("bilisearch5", query, use_proxy=False),
+            return_exceptions=True,
+        )
+        merged: List[Candidate] = []
+        for item in results:
+            if isinstance(item, list):
+                merged.extend(item)
+        return merged
 
     @staticmethod
     def _parse_duration(dur: str) -> float:
@@ -337,14 +505,12 @@ class MusicDownloader:
             else:
                 if 45 <= cand.duration <= 540:
                     dur_score = 0.6
-                elif cand.duration < 35 or cand.duration > 900:
+                elif 0 < cand.duration < 35 or cand.duration > 900:
                     dur_score = 0.2
                 else:
                     dur_score = 0.45
 
-            # Context-aware variant penalty (English + Chinese)
-            # Group-level check so e.g. querying "live" allows "Live 演唱会现场",
-            # while still penalizing unrelated hard variants (instrumental/cover).
+            # Context-aware group-level variant penalty (English + Chinese)
             penalty = 0.0
             if (
                 cls._HARD_VARIANT_RE.search(cand.title)
@@ -405,6 +571,7 @@ class MusicDownloader:
         query: str,
         output_template: str,
         run_tag: str = "",
+        use_proxy: bool = True,
     ) -> Tuple[Optional[Path], str]:
         """Download via yt-dlp and convert to the configured audio format."""
         python_exe = self._find_python()
@@ -433,9 +600,16 @@ class MusicDownloader:
         if ffmpeg:
             cmd.extend(["--ffmpeg-location", ffmpeg])
 
-        proxy = self.config.proxy()
-        if proxy:
-            cmd.extend(["--proxy", proxy])
+        if use_proxy:
+            proxy = self.config.proxy()
+            if proxy:
+                cmd.extend(["--proxy", proxy])
+
+        is_bilibili = "bilibili.com" in query.lower() or query.lower().startswith("bilisearch")
+        if not is_bilibili:
+            cookies = self.config.cookies_file()
+            if cookies:
+                cmd.extend(["--cookies", cookies])
 
         started_at = time.time()
         try:
